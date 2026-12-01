@@ -30,9 +30,13 @@ forbid (principal is Permitd::Workflow, action == Permitd::Action::"secrets:reve
 
 // Workflows never act on finxul-* objects by name, except mounting a finxul-ai-* project
 // key (each project's own policy still has to permit that).
-// NOT covered: a container create body can still name finxul-* objects in other fields
-// (bind mounts of the secret store, pid/net/ipc namespaces, volumes_from, volumes,
-// networks, pod). Constraining create bodies is an open owner decision.
+// Create bodies are covered too: pods, named volumes and networks they attach are
+// checked as pods:use / volumes:use / networks:use on their real names.
 forbid (principal is Permitd::Workflow, action, resource)
 when { resource.name like "finxul-*" }
 unless { action == Permitd::Action::"secrets:use" && resource.name like "finxul-ai-*" };
+
+// Workflows never create anything that reaches outside itself: host paths, host or
+// another container's namespaces, volumes_from, devices, privileged, unknown fields,
+// volumes backed by driver options (see permitd's routing/screen.rs).
+forbid (principal is Permitd::Workflow, action == Permitd::Action::"create:unconfined", resource);

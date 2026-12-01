@@ -9,7 +9,8 @@ permit (
         Permitd::Action::"volumes:create", Permitd::Action::"volumes:remove", Permitd::Action::"volumes:inspect",
         Permitd::Action::"networks:create", Permitd::Action::"networks:remove",
         Permitd::Action::"secrets:create", Permitd::Action::"secrets:remove",
-        Permitd::Action::"secrets:inspect", Permitd::Action::"secrets:reveal", Permitd::Action::"secrets:use"
+        Permitd::Action::"secrets:inspect", Permitd::Action::"secrets:reveal", Permitd::Action::"secrets:use",
+        Permitd::Action::"volumes:use", Permitd::Action::"networks:use", Permitd::Action::"pods:use"
     ],
     resource
 ) when { principal.sub == "finxul-ai-backend" && resource.name like "finxul-*" };

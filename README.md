@@ -184,6 +184,8 @@ permitd validate --schema schema.cedarschema --policies /home/permitd/config/pol
 
 Also copy the new `examples/routes.podman.toml`: create routes now authorize on the body's `name`, and the secrets/restart/exists routes are new.
 
+**Create bodies are screened** (container, pod and volume create). Deploy the updated `run/policies` together with the binary, or existing deploys break: a create that attaches a pod, named volume or network now also needs `pods:use` / `volumes:use` / `networks:use` on that object (pong and Transcendence now permit their own objects and the `apps` network). A create that reaches outside itself needs `create:unconfined`, which the guardrail forbids for every workflow. That covers host paths (`mounts`, overlay volumes), host or another container's namespaces, `volumes_from`, devices, `privileged`, any field permitd does not recognise, and volumes backed by driver options.
+
 ### TODO
 
 - [ ] Create a Debian package (`.deb`) for permitd following Debian packaging best practices (`debian/` directory with `control`, `rules`, `changelog`, `postinst`, etc.). This would replace the manual deploy script with proper `dpkg`/`apt` installation, systemd service management via `dh_installsystemd`, and config file handling via `conffiles`.

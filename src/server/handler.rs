@@ -16,6 +16,7 @@ use crate::routing::matcher::RouteMatcher;
 use crate::routing::body::container_secret_refs;
 use crate::routing::query::QueryParams;
 use crate::routing::resource::extract_resource;
+use crate::routing::screen::screen_create;
 
 pub struct AppState {
     pub jwt_validator: MultiIssuerValidator,
@@ -128,7 +129,8 @@ pub async fn handle_request(
     // These two checks are keyed on the action, not on route-file flags, so an
     // outdated routes.toml can't switch them off:
     // - any `showsecret` key (as podman matches it) turns an inspect into a reveal;
-    // - container create always authorizes every secret it mounts (needs the body).
+    // - container create always authorizes every secret it mounts (needs the body);
+    // - container/pod/volume create bodies are screened (`routing::screen`).
     let action = if route_match.action == "secrets:inspect" && query_params.has_key("showsecret") {
         "secrets:reveal".to_string()
     } else {
@@ -138,7 +140,8 @@ pub async fn handle_request(
 
     // Routes that authorize on the body read it (capped) before evaluation.
     let (mut parts, body) = req.into_parts();
-    let (early_body, late_body) = if route_match.route.needs_body() || is_container_create {
+    let is_screened = matches!(action.as_str(), "containers:create" | "pods:create" | "volumes:create");
+    let (early_body, late_body) = if route_match.route.needs_body() || is_screened {
         (Some(read_body_limited(body, MAX_INSPECTED_BODY).await?), None)
     } else {
         (None, Some(body))
@@ -175,10 +178,29 @@ pub async fn handle_request(
         state.log_denied,
     )?;
 
+    // Create bodies: reaching outside the object needs `create:unconfined`, and every
+    // pod/volume/network attached needs `*:use` on its real name.
+    let version = route_match.params.get("version").cloned().unwrap_or_default();
+    if let Some(screen) = screen_create(&action, early_body.as_deref().unwrap_or(b""))? {
+        if !screen.unconfined.is_empty() {
+            tracing::info!(fields = ?screen.unconfined, resource_id = %resource.id, "Unconfined create body");
+            eval::evaluate(&state.cedar_engine, &principal, "create:unconfined", &resource, state.log_denied)?;
+        }
+        for u in &screen.uses {
+            let name = crate::server::enrich::resolve_object_name(&state.proxy, &version, u.resource_type, &u.reference).await?;
+            eval::evaluate(
+                &state.cedar_engine,
+                &principal,
+                u.action,
+                &ResourceRef::new(u.resource_type, &name),
+                state.log_denied,
+            )?;
+        }
+    }
+
     // Container create: every secret the container would mount needs `secrets:use`.
     if is_container_create {
         let body = early_body.as_deref().unwrap_or(b"");
-        let version = route_match.params.get("version").cloned().unwrap_or_default();
         for reference in container_secret_refs(body)? {
             let name = crate::server::enrich::resolve_secret_name(&state.proxy, &version, &reference).await?;
             eval::evaluate(
@@ -646,5 +668,119 @@ resource_from = "path:id"
             .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert!(h.upstream_requests().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use crate::server::handler::secret_tests::POLICIES;
+    use crate::server::test_harness::{Harness, ROUTES};
+    use axum::http::StatusCode;
+    use serde_json::{Value, json};
+
+    /// POLICIES + the create:unconfined guardrail + pong's attach permits.
+    fn policies(extra: &str) -> String {
+        format!(
+            r#"{POLICIES}
+forbid (principal is Permitd::Workflow, action == Permitd::Action::"create:unconfined", resource);
+permit (principal is Permitd::Workflow,
+  action in [Permitd::Action::"pods:use", Permitd::Action::"volumes:use", Permitd::Action::"pods:create", Permitd::Action::"volumes:create"],
+  resource) when {{ principal.repository == "waltervargas/pong" && resource.name like "waltervargas-pong-*" }};
+permit (principal is Permitd::Workflow, action == Permitd::Action::"networks:use", resource)
+when {{ principal.repository == "waltervargas/pong" && resource.name == "apps" }};
+{extra}"#
+        )
+    }
+
+    async fn start(extra: &str) -> Harness {
+        let h = Harness::start(&policies(extra), ROUTES).await;
+        for kind in ["pods", "volumes", "networks", "secrets"] {
+            h.respond("GET", &format!("/v5.0.0/libpod/{kind}/"), 404, json!({}));
+        }
+        h
+    }
+
+    async fn pong(h: &Harness, path: &str, body: Value) -> StatusCode {
+        let t = h.gh_token("waltervargas/pong", "waltervargas");
+        h.send("POST", path, Some(&t), body.to_string()).await.0
+    }
+
+    fn posts(h: &Harness) -> usize {
+        h.upstream_requests().iter().filter(|r| r.method == "POST").count()
+    }
+
+    const CREATE: &str = "/v5.0.0/libpod/containers/create";
+
+    #[tokio::test]
+    async fn pong_deploy_body_still_allowed() {
+        let h = start("").await;
+        let body = json!({"name":"waltervargas-pong-main","image":"x","netns":{"nsmode":"bridge"},
+            "networks":{"apps":{}},"pod":"waltervargas-pong-main",
+            "volumes":[{"Name":"waltervargas-pong-data","Dest":"/d"}],"restart_policy":"unless-stopped"});
+        assert_eq!(pong(&h, CREATE, body).await, StatusCode::OK);
+        assert_eq!(posts(&h), 1);
+    }
+
+    #[tokio::test]
+    async fn workflow_bind_mount_of_secret_store_denied_even_with_broad_permit() {
+        let h = start(r#"permit (principal, action == Permitd::Action::"create:unconfined", resource);"#).await;
+        let body = json!({"name":"waltervargas-pong-x","image":"x",
+            "mounts":[{"type":"bind","source":"/home/permitd/.local/share/containers/storage/secrets","destination":"/s"}]});
+        assert_eq!(pong(&h, CREATE, body).await, StatusCode::FORBIDDEN);
+        assert_eq!(posts(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn workflow_joining_gateway_pid_namespace_denied() {
+        let h = start("").await;
+        let body = json!({"name":"waltervargas-pong-x","image":"x","pidns":{"nsmode":"container","value":"finxul-home-litellm"}});
+        assert_eq!(pong(&h, CREATE, body).await, StatusCode::FORBIDDEN);
+        assert_eq!(posts(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn workflow_mounting_finxul_volume_denied_even_with_broad_use_permit() {
+        let h = start(r#"permit (principal is Permitd::Workflow, action == Permitd::Action::"volumes:use", resource);"#).await;
+        let body = json!({"name":"waltervargas-pong-x","image":"x","volumes":[{"Name":"finxul-home-pgdata","Dest":"/d"}]});
+        assert_eq!(pong(&h, CREATE, body).await, StatusCode::FORBIDDEN);
+        assert_eq!(posts(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn network_referenced_by_id_is_resolved_to_name() {
+        let h = start("").await;
+        h.respond("GET", "/v5.0.0/libpod/networks/9f8e/json", 200, json!({"name":"finxul-home-net","id":"9f8e"}));
+        let body = json!({"name":"waltervargas-pong-x","image":"x","networks":{"9f8e":{}}});
+        assert_eq!(pong(&h, CREATE, body).await, StatusCode::FORBIDDEN);
+        assert_eq!(posts(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn pod_not_permitted_denied() {
+        let h = start("").await;
+        let body = json!({"name":"waltervargas-pong-x","image":"x","pod":"karenbolon-transcendence-main"});
+        assert_eq!(pong(&h, CREATE, body).await, StatusCode::FORBIDDEN);
+        assert_eq!(posts(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn pod_create_with_host_pid_denied_plain_pod_allowed() {
+        let h = start("").await;
+        let p = "/v5.0.0/libpod/pods/create";
+        let bad = json!({"name":"waltervargas-pong-p","pidns":{"nsmode":"host"}});
+        assert_eq!(pong(&h, p, bad).await, StatusCode::FORBIDDEN);
+        let ok = json!({"name":"waltervargas-pong-p","netns":{"nsmode":"bridge"},"networks":{"apps":{}}});
+        assert_eq!(pong(&h, p, ok).await, StatusCode::OK);
+        assert_eq!(posts(&h), 1);
+    }
+
+    #[tokio::test]
+    async fn volume_backed_by_host_path_denied_plain_volume_allowed() {
+        let h = start("").await;
+        let p = "/v5.0.0/libpod/volumes/create";
+        let bad = json!({"name":"waltervargas-pong-v","Options":{"type":"none","o":"bind","device":"/home"}});
+        assert_eq!(pong(&h, p, bad).await, StatusCode::FORBIDDEN);
+        assert_eq!(pong(&h, p, json!({"name":"waltervargas-pong-v"})).await, StatusCode::OK);
+        assert_eq!(posts(&h), 1);
     }
 }

@@ -55,4 +55,11 @@ namespace Permitd {
     action "secrets:reveal" appliesTo { principal: [Workflow, Service], resource: [Secret] };
     // mount a secret into a container being created.
     action "secrets:use" appliesTo { principal: [Workflow, Service], resource: [Secret] };
+    // attach an existing pod / named volume / network to a container or pod being created.
+    action "pods:use" appliesTo { principal: [Workflow, Service], resource: [Pod] };
+    action "volumes:use" appliesTo { principal: [Workflow, Service], resource: [Volume] };
+    action "networks:use" appliesTo { principal: [Workflow, Service], resource: [Network] };
+    // a create body that reaches outside the object (host paths, host or another
+    // container's namespaces, volumes_from, devices, privileged, unknown fields).
+    action "create:unconfined" appliesTo { principal: [Workflow, Service], resource: [Container, Pod, Volume] };
 }

@@ -178,4 +178,33 @@ mod matrix {
         // The pong policy doesn't grant secrets:use, so it can't mount a Finxul key.
         assert!(!allowed(&e, &pong(), "secrets:use", &res("Secret", "finxul-ai-home-pong")));
     }
+
+    #[test]
+    fn pong_attaches_own_objects_and_apps_network_only() {
+        let e = engine("");
+        assert!(allowed(&e, &pong(), "networks:use", &res("Network", "apps")));
+        assert!(allowed(&e, &pong(), "volumes:use", &res("Volume", "waltervargas-pong-data")));
+        assert!(allowed(&e, &pong(), "pods:use", &res("Pod", "waltervargas-pong-main")));
+        assert!(!allowed(&e, &pong(), "networks:use", &res("Network", "finxul-home-net")));
+        assert!(!allowed(&e, &pong(), "volumes:use", &res("Volume", "karenbolon-transcendence-data")));
+    }
+
+    #[test]
+    fn workflow_never_creates_unconfined_even_with_broad_permit() {
+        let e = engine(r#"permit(principal is Permitd::Workflow, action, resource);"#);
+        for (t, id) in [("Container", "waltervargas-pong-web"), ("Pod", "waltervargas-pong-p"), ("Volume", "waltervargas-pong-v")] {
+            assert!(!allowed(&e, &pong(), "create:unconfined", &res(t, id)), "{t}");
+        }
+        assert!(!allowed(&e, &pong(), "volumes:use", &res("Volume", "finxul-home-pgdata")));
+    }
+
+    #[test]
+    fn finxul_attaches_finxul_objects_but_is_not_unconfined() {
+        let e = engine("");
+        let f = finxul("https://ai.walt3r.dev");
+        assert!(allowed(&e, &f, "volumes:use", &res("Volume", "finxul-home-pgdata")));
+        assert!(allowed(&e, &f, "networks:use", &res("Network", "finxul-home-net")));
+        assert!(!allowed(&e, &f, "networks:use", &res("Network", "apps")));
+        assert!(!allowed(&e, &f, "create:unconfined", &res("Container", "finxul-home-litellm")));
+    }
 }

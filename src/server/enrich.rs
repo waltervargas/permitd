@@ -34,6 +34,33 @@ pub async fn resolve_secret_name(
     }
 }
 
+/// The real name of a pod, named volume or network referenced by name or ID
+/// (podman's inspect also accepts unique prefixes). 404 -> the reference unchanged.
+pub async fn resolve_object_name(
+    proxy: &UnixSocketProxy,
+    version: &str,
+    resource_type: &str,
+    reference: &str,
+) -> Result<String, AppError> {
+    let (kind, field) = match resource_type {
+        "Pod" => ("pods", "/Name"),
+        "Volume" => ("volumes", "/Name"),
+        "Network" => ("networks", "/name"),
+        other => return Err(AppError::RouteMapping(format!("no lookup for {other}"))),
+    };
+    let path = format!("/v{version}/libpod/{kind}/{}/json", enc(reference));
+    let (status, json) = proxy.get_json(&path).await?;
+    match status.as_u16() {
+        200 => json
+            .pointer(field)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| AppError::Proxy(format!("{kind} inspect without a name"))),
+        404 => Ok(reference.to_string()),
+        s => Err(AppError::Proxy(format!("{kind} lookup returned {s}"))),
+    }
+}
+
 /// A container's real name and labels, looked up by name or ID.
 /// 404 -> None (authorize on the given name; podman will 404 too).
 pub async fn resolve_container(
