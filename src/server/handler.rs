@@ -13,6 +13,7 @@ use crate::cedar::entities::ResourceRef;
 use crate::jwt::validation::MultiIssuerValidator;
 use crate::proxy::upstream::UnixSocketProxy;
 use crate::routing::matcher::RouteMatcher;
+use crate::routing::query::QueryParams;
 use crate::routing::resource::extract_resource;
 
 pub struct AppState {
@@ -23,6 +24,23 @@ pub struct AppState {
     pub log_authorized: bool,
     pub log_denied: bool,
     pub log_jwt_claims: bool,
+}
+
+/// Body cap for routes that authorize on the body.
+pub const MAX_INSPECTED_BODY: usize = 1_048_576;
+
+async fn read_body_limited(body: Body, limit: usize) -> Result<Bytes, AppError> {
+    http_body_util::Limited::new(body, limit)
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .map_err(|e| {
+            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                AppError::PayloadTooLarge
+            } else {
+                AppError::Proxy(format!("Failed to read body: {e}"))
+            }
+        })
 }
 
 pub async fn health_check() -> impl IntoResponse {
@@ -91,7 +109,8 @@ pub async fn handle_request(
         tracing::debug!(principal = ?principal, "JWT principal");
     }
 
-    let route_match = match state.route_matcher.match_request(&method, &path) {
+    let query_params = QueryParams::parse(&query)?;
+    let route_match = match state.route_matcher.match_request(&method, &path, &query_params) {
         Some(m) => m,
         None => {
             tracing::warn!(
@@ -104,8 +123,22 @@ pub async fn handle_request(
             return Err(AppError::NoRouteMatch);
         }
     };
-    let resource_id = extract_resource(&route_match.resource_from, &route_match.params, &query, "");
 
+    // Routes that authorize on the body read it (capped) before evaluation.
+    let (mut parts, body) = req.into_parts();
+    let (early_body, late_body) = if route_match.route.needs_body() {
+        (Some(read_body_limited(body, MAX_INSPECTED_BODY).await?), None)
+    } else {
+        (None, Some(body))
+    };
+
+    let resource_id = extract_resource(
+        &route_match.resource_from,
+        &route_match.params,
+        &query_params,
+        early_body.as_deref().unwrap_or(b""),
+        &route_match.resource_type,
+    )?;
     let resource = ResourceRef::new(&route_match.resource_type, &resource_id);
     eval::evaluate(
         &state.cedar_engine,
@@ -126,14 +159,17 @@ pub async fn handle_request(
         );
     }
 
-    let (mut parts, body) = req.into_parts();
     parts.headers.remove("authorization");
 
-    let body_bytes = body
-        .collect()
-        .await
-        .map_err(|e| AppError::Proxy(format!("Failed to read body: {}", e)))?
-        .to_bytes();
+    let body_bytes = match (early_body, late_body) {
+        (Some(b), _) => b,
+        (None, Some(body)) => body
+            .collect()
+            .await
+            .map_err(|e| AppError::Proxy(format!("Failed to read body: {}", e)))?
+            .to_bytes(),
+        (None, None) => Bytes::new(),
+    };
     let upstream_body: BoxBody<Bytes, hyper::Error> =
         BoxBody::new(http_body_util::Full::new(body_bytes).map_err(|never| match never {}));
     let upstream_req = hyper::Request::from_parts(parts, upstream_body);
@@ -207,5 +243,52 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(h.upstream_requests().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use crate::server::test_harness::{Harness, ROUTES};
+    use axum::http::StatusCode;
+
+    const POLICY: &str = r#"
+permit(principal is Permitd::Service, action in [Permitd::Action::"volumes:create", Permitd::Action::"images:pull"], resource)
+  when { resource.name like "finxul-*" || resource.name like "ghcr.io/*" };"#;
+
+    #[tokio::test]
+    async fn oversized_body_is_413_on_body_routes() {
+        let h = Harness::start(POLICY, ROUTES).await;
+        let t = h.finxul_token("finxul-ai-backend");
+        let big = format!(r#"{{"Name":"finxul-v","pad":"{}"}}"#, "x".repeat(1_048_577));
+        let (status, _) = h.send("POST", "/v5.0.0/libpod/volumes/create", Some(&t), big).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(h.upstream_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bad_request_is_never_forwarded() {
+        let h = Harness::start(POLICY, ROUTES).await;
+        let t = h.finxul_token("finxul-ai-backend");
+        let (status, _) = h
+            .send("POST", "/v5.0.0/libpod/images/pull?reference=ghcr.io/a&reference=evil", Some(&t), "")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(h.upstream_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn volume_name_taken_from_body() {
+        let h = Harness::start(POLICY, ROUTES).await;
+        let t = h.finxul_token("finxul-ai-backend");
+        let body = r#"{"Name":"finxul-home-pgdata","Label":{}}"#;
+        let (status, _) = h.send("POST", "/v5.0.0/libpod/volumes/create", Some(&t), body).await;
+        assert_eq!(status, StatusCode::OK);
+        let reqs = h.upstream_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].body, body.as_bytes());
+        let (status, _) = h
+            .send("POST", "/v5.0.0/libpod/volumes/create", Some(&t), r#"{"Name":"other"}"#)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

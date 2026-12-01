@@ -1487,6 +1487,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonwebtoken",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

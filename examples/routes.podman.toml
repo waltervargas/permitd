@@ -7,7 +7,7 @@ method = "POST"
 path_pattern = "/v{version}/libpod/containers/create"
 action = "containers:create"
 resource_type = "Container"
-resource_from = "wildcard"
+resource_from = "body:name"
 
 [[routes]]
 method = "GET"
@@ -93,7 +93,7 @@ method = "POST"
 path_pattern = "/v{version}/libpod/volumes/create"
 action = "volumes:create"
 resource_type = "Volume"
-resource_from = "wildcard"
+resource_from = "body:name"
 
 [[routes]]
 method = "DELETE"
@@ -115,7 +115,7 @@ method = "POST"
 path_pattern = "/v{version}/libpod/networks/create"
 action = "networks:create"
 resource_type = "Network"
-resource_from = "wildcard"
+resource_from = "body:name"
 
 [[routes]]
 method = "DELETE"
@@ -137,7 +137,7 @@ method = "POST"
 path_pattern = "/v{version}/libpod/pods/create"
 action = "pods:create"
 resource_type = "Pod"
-resource_from = "wildcard"
+resource_from = "body:name"
 
 [[routes]]
 method = "POST"

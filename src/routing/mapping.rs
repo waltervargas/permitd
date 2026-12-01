@@ -14,6 +14,25 @@ pub struct RouteConfig {
     pub action: String,
     pub resource_type: String,
     pub resource_from: String,
+    /// Match only if this query key is present (decoded, ASCII case-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_present: Option<String>,
+    /// Match only if this query key is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_absent: Option<String>,
+    /// Look the resource up upstream before authorizing (`"container"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrich: Option<String>,
+    /// Inspect the body beyond `resource_from` (`"container_create"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+impl RouteConfig {
+    /// Whether the handler must read the body before authorizing.
+    pub fn needs_body(&self) -> bool {
+        self.resource_from.starts_with("body:") || self.body.is_some()
+    }
 }
 
 impl RouteMapping {
