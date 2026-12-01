@@ -8,6 +8,8 @@ path_pattern = "/v{version}/libpod/containers/create"
 action = "containers:create"
 resource_type = "Container"
 resource_from = "body:name"
+# also authorizes secrets:use on every secret the container mounts
+body = "container_create"
 
 [[routes]]
 method = "GET"
@@ -158,4 +160,43 @@ method = "DELETE"
 path_pattern = "/v{version}/libpod/pods/{id}"
 action = "pods:remove"
 resource_type = "Pod"
+resource_from = "path:id"
+
+# Secret operations
+[[routes]]
+method = "POST"
+path_pattern = "/v{version}/libpod/secrets/create"
+action = "secrets:create"
+resource_type = "Secret"
+resource_from = "query:name"
+
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/secrets/json"
+action = "secrets:list"
+resource_type = "Secret"
+resource_from = "wildcard"
+
+# showsecret present (any value, any case) returns the secret value
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/secrets/{id}/json"
+action = "secrets:reveal"
+resource_type = "Secret"
+resource_from = "path:id"
+query_present = "showsecret"
+
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/secrets/{id}/json"
+action = "secrets:inspect"
+resource_type = "Secret"
+resource_from = "path:id"
+query_absent = "showsecret"
+
+[[routes]]
+method = "DELETE"
+path_pattern = "/v{version}/libpod/secrets/{id}"
+action = "secrets:remove"
+resource_type = "Secret"
 resource_from = "path:id"

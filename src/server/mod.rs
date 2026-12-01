@@ -1,3 +1,4 @@
+pub mod enrich;
 pub mod handler;
 #[cfg(test)]
 pub mod test_harness;

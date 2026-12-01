@@ -13,6 +13,7 @@ use crate::cedar::entities::ResourceRef;
 use crate::jwt::validation::MultiIssuerValidator;
 use crate::proxy::upstream::UnixSocketProxy;
 use crate::routing::matcher::RouteMatcher;
+use crate::routing::body::container_secret_refs;
 use crate::routing::query::QueryParams;
 use crate::routing::resource::extract_resource;
 
@@ -147,6 +148,22 @@ pub async fn handle_request(
         &resource,
         state.log_denied,
     )?;
+
+    // Container create: every secret the container would mount needs `secrets:use`.
+    if route_match.route.body.as_deref() == Some("container_create") {
+        let body = early_body.as_deref().unwrap_or(b"");
+        let version = route_match.params.get("version").cloned().unwrap_or_default();
+        for reference in container_secret_refs(body)? {
+            let name = crate::server::enrich::resolve_secret_name(&state.proxy, &version, &reference).await?;
+            eval::evaluate(
+                &state.cedar_engine,
+                &principal,
+                "secrets:use",
+                &ResourceRef::new("Secret", &name),
+                state.log_denied,
+            )?;
+        }
+    }
 
     if state.log_authorized {
         tracing::info!(
@@ -290,5 +307,156 @@ permit(principal is Permitd::Service, action in [Permitd::Action::"volumes:creat
             .send("POST", "/v5.0.0/libpod/volumes/create", Some(&t), r#"{"Name":"other"}"#)
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use crate::routing::matcher::RouteMatcher;
+    use crate::routing::mapping::RouteMapping;
+use crate::routing::query::QueryParams;
+    use crate::server::test_harness::{Harness, ROUTES};
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    /// Guardrail (Task 7 lines) + Finxul secrets + pong's project policy.
+    pub const POLICIES: &str = r#"
+forbid (principal is Permitd::Workflow, action, resource)
+unless { principal.actor == "waltervargas" && principal.repository_owner == "waltervargas" };
+forbid (principal is Permitd::Service, action, resource)
+unless { principal.issuer == "{FINXUL_ISSUER}" && principal.sub == "finxul-ai-backend" };
+forbid (principal is Permitd::Workflow, action == Permitd::Action::"secrets:reveal", resource);
+forbid (principal is Permitd::Workflow, action, resource)
+when { resource.name like "finxul-*" }
+unless { action == Permitd::Action::"secrets:use" && resource.name like "finxul-ai-*" };
+
+permit (principal is Permitd::Service,
+  action in [Permitd::Action::"secrets:create", Permitd::Action::"secrets:remove", Permitd::Action::"secrets:inspect",
+             Permitd::Action::"secrets:reveal", Permitd::Action::"secrets:use"],
+  resource) when { principal.sub == "finxul-ai-backend" && resource.name like "finxul-*" };
+
+permit (principal is Permitd::Workflow, action == Permitd::Action::"secrets:use", resource)
+when { principal.repository == "waltervargas/pong" && resource.name == "finxul-ai-home-pong" };
+permit (principal is Permitd::Workflow, action == Permitd::Action::"containers:create", resource)
+when { principal.repository == "waltervargas/pong" && resource.name like "waltervargas-pong-*" };
+"#;
+
+    const CREATE: &str = "/v5.0.0/libpod/containers/create";
+
+    async fn pong_create(h: &Harness, body: serde_json::Value) -> StatusCode {
+        let t = h.gh_token("waltervargas/pong", "waltervargas");
+        h.send("POST", CREATE, Some(&t), body.to_string()).await.0
+    }
+
+    fn forwarded_creates(h: &Harness) -> usize {
+        h.upstream_requests().iter().filter(|r| r.path_and_query == CREATE).count()
+    }
+
+    #[tokio::test]
+    async fn create_with_secret_env_requires_secrets_use() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/secrets/", 404, json!({}));
+        let s = pong_create(&h, json!({"name":"waltervargas-pong-web","image":"x","secret_env":{"OPENAI_API_KEY":"finxul-ai-home-blog"}})).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(forwarded_creates(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn create_with_own_project_secret_allowed() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/secrets/finxul-ai-home-pong/json", 200, json!({"Spec":{"Name":"finxul-ai-home-pong"}}));
+        let s = pong_create(&h, json!({"name":"waltervargas-pong-web","image":"x","secret_env":{"OPENAI_API_KEY":"finxul-ai-home-pong"}})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(forwarded_creates(&h), 1);
+    }
+
+    #[tokio::test]
+    async fn create_secrets_list_source_checked() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/secrets/", 404, json!({}));
+        let s = pong_create(&h, json!({"name":"waltervargas-pong-web","image":"x","secrets":[{"Source":"finxul-gw-home-master-key","target":"k"}]})).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // Key-case variants of `secret_env` are ambiguous, never ignored.
+        let s = pong_create(&h, json!({"name":"waltervargas-pong-web","secret_env":{},"Secret_Env":{"K":"finxul-gw-home-master-key"}})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(forwarded_creates(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn secret_referenced_by_id_is_resolved_to_name() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/secrets/a1b2c3/json", 200, json!({"ID":"a1b2c3","Spec":{"Name":"finxul-gw-home-master-key"}}));
+        let s = pong_create(&h, json!({"name":"waltervargas-pong-web","image":"x","secret_env":{"K":"a1b2c3"}})).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let lookups: Vec<_> = h.upstream_requests().into_iter().filter(|r| r.method == "GET").collect();
+        assert_eq!(lookups.len(), 1);
+        assert_eq!(lookups[0].path_and_query, "/v5.0.0/libpod/secrets/a1b2c3/json");
+        assert_eq!(forwarded_creates(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn secret_lookup_failure_is_502_not_forwarded() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/secrets/", 500, json!({}));
+        let s = pong_create(&h, json!({"name":"waltervargas-pong-web","secret_env":{"K":"finxul-ai-home-pong"}})).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert_eq!(forwarded_creates(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn workflow_cannot_mount_gateway_credentials() {
+        let broad = format!(
+            "{POLICIES}\npermit(principal is Permitd::Workflow, action == Permitd::Action::\"secrets:use\", resource);"
+        );
+        let h = Harness::start(&broad, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/secrets/", 404, json!({}));
+        let s = pong_create(&h, json!({"name":"waltervargas-pong-web","secret_env":{"K":"finxul-gw-home-master-key"}})).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(forwarded_creates(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn create_name_from_body() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        let broad = json!({"name":"finxul-home-litellm","image":"x"});
+        assert_eq!(pong_create(&h, broad).await, StatusCode::FORBIDDEN);
+        assert_eq!(forwarded_creates(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn reveal_needs_reveal_action() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        let path = "/v5.0.0/libpod/secrets/finxul-ai-home-pong/json?showsecret=true";
+        let fx = h.finxul_token("finxul-ai-backend");
+        assert_eq!(h.send("GET", path, Some(&fx), "").await.0, StatusCode::OK);
+        let pong = h.gh_token("waltervargas/pong", "waltervargas");
+        assert_eq!(h.send("GET", path, Some(&pong), "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(h.upstream_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn secret_create_uses_query_name() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        let fx = h.finxul_token("finxul-ai-backend");
+        let ok = "/v5.0.0/libpod/secrets/create?name=finxul-ai-home-pong&replace=true";
+        assert_eq!(h.send("POST", ok, Some(&fx), "sk-x").await.0, StatusCode::OK);
+        let other = "/v5.0.0/libpod/secrets/create?name=pong-db&replace=true";
+        assert_eq!(h.send("POST", other, Some(&fx), "x").await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn secret_inspect_route_never_matches_showsecret() {
+        let routes: RouteMapping = toml::from_str(ROUTES).unwrap();
+        let m = RouteMatcher::new(routes.routes);
+        for q in ["showsecret=false", "ShowSecret=1", "show%73ecret=true", "showsecret", "a=b&showsecret=0"] {
+            let r = m
+                .match_request("GET", "/v5.0.0/libpod/secrets/finxul-ai-x/json", &QueryParams::parse(q).unwrap())
+                .unwrap();
+            assert_eq!(r.action, "secrets:reveal", "{q}");
+        }
+        let r = m
+            .match_request("GET", "/v5.0.0/libpod/secrets/finxul-ai-x/json", &QueryParams::default())
+            .unwrap();
+        assert_eq!(r.action, "secrets:inspect");
     }
 }

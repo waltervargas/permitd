@@ -68,6 +68,43 @@ pub fn json_string_field(body: &[u8], key: &str) -> Result<Option<String>, AppEr
     }
 }
 
+/// Every secret a libpod container-create body would mount: `secrets[].Source`
+/// and every value of `secret_env` (podman v5.4.2 `pkg/specgen`). Keys are matched
+/// as Go matches them; ambiguity or a non-string reference is a bad request.
+pub fn container_secret_refs(body: &[u8]) -> Result<Vec<String>, AppError> {
+    let top = Entries::parse(body)?;
+    let mut refs = Vec::new();
+    match top.field("secrets")? {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let entries = Entries::parse(item.to_string().as_bytes())?;
+                match entries.field("source")? {
+                    Some(Value::String(s)) => refs.push(s.clone()),
+                    // A secret without a source names nothing podman can resolve; refuse it.
+                    _ => return Err(AppError::BadRequest("secrets[] entry without a string Source".into())),
+                }
+            }
+        }
+        Some(_) => return Err(AppError::BadRequest("`secrets` is not an array".into())),
+    }
+    match top.field("secret_env")? {
+        None | Some(Value::Null) => {}
+        Some(obj @ Value::Object(_)) => {
+            // Re-parse to keep duplicate env names visible (they would override each other in Go).
+            let entries = Entries::parse(obj.to_string().as_bytes())?;
+            for (_, v) in &entries.0 {
+                match v {
+                    Value::String(s) => refs.push(s.clone()),
+                    _ => return Err(AppError::BadRequest("`secret_env` value is not a string".into())),
+                }
+            }
+        }
+        Some(_) => return Err(AppError::BadRequest("`secret_env` is not an object".into())),
+    }
+    Ok(refs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +148,19 @@ mod tests {
         bad(json_string_field(b"[]", "name"));
         bad(json_string_field(b"not json", "name"));
         bad(json_string_field(br#"{"name":5}"#, "name"));
+    }
+
+    #[test]
+    fn secret_refs_collected() {
+        let refs = container_secret_refs(
+            br#"{"name":"x","secrets":[{"Source":"a","Target":"t"},{"source":"b"}],"secret_env":{"K":"c","L":"d"}}"#,
+        )
+        .unwrap();
+        assert_eq!(refs, vec!["a", "b", "c", "d"]);
+        assert!(container_secret_refs(br#"{"name":"x"}"#).unwrap().is_empty());
+        bad(container_secret_refs(br#"{"secrets":[{"Source":"a","SOURCE":"b"}]}"#));
+        bad(container_secret_refs(br#"{"secrets":[{"target":"a"}]}"#));
+        bad(container_secret_refs(br#"{"secret_env":{"K":5}}"#));
+        bad(container_secret_refs(br#"{"secret_env":[]}"#));
     }
 }

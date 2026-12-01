@@ -13,6 +13,32 @@ pub struct UnixSocketProxy {
 }
 
 impl UnixSocketProxy {
+    /// A permitd-originated GET to the upstream socket (lookups before authorization).
+    pub async fn get_json(
+        &self,
+        path_and_query: &str,
+    ) -> Result<(hyper::StatusCode, serde_json::Value), AppError> {
+        use http_body_util::BodyExt;
+        let req = Request::builder()
+            .method("GET")
+            .uri(path_and_query)
+            .header("host", "d")
+            .body(BoxBody::new(
+                http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}),
+            ))
+            .map_err(|e| AppError::Proxy(format!("lookup request: {e}")))?;
+        let resp = self.forward(req).await?;
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| AppError::Proxy(format!("lookup body: {e}")))?
+            .to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        Ok((status, json))
+    }
+
     pub fn new(socket_path: String) -> Self {
         Self { socket_path }
     }
