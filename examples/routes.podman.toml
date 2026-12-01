@@ -24,6 +24,7 @@ path_pattern = "/v{version}/libpod/containers/{id}/json"
 action = "containers:inspect"
 resource_type = "Container"
 resource_from = "path:id"
+enrich = "container"
 
 [[routes]]
 method = "POST"
@@ -31,6 +32,7 @@ path_pattern = "/v{version}/libpod/containers/{id}/start"
 action = "containers:start"
 resource_type = "Container"
 resource_from = "path:id"
+enrich = "container"
 
 [[routes]]
 method = "POST"
@@ -38,6 +40,7 @@ path_pattern = "/v{version}/libpod/containers/{id}/stop"
 action = "containers:stop"
 resource_type = "Container"
 resource_from = "path:id"
+enrich = "container"
 
 [[routes]]
 method = "DELETE"
@@ -45,6 +48,7 @@ path_pattern = "/v{version}/libpod/containers/{id}"
 action = "containers:remove"
 resource_type = "Container"
 resource_from = "path:id"
+enrich = "container"
 
 [[routes]]
 method = "GET"
@@ -60,7 +64,22 @@ action = "containers:exec"
 resource_type = "Container"
 resource_from = "path:id"
 
+[[routes]]
+method = "POST"
+path_pattern = "/v{version}/libpod/containers/{id}/restart"
+action = "containers:restart"
+resource_type = "Container"
+resource_from = "path:id"
+enrich = "container"
+
 # Image operations
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/images/{id}/exists"
+action = "images:inspect"
+resource_type = "Image"
+resource_from = "path:id"
+
 [[routes]]
 method = "POST"
 path_pattern = "/v{version}/libpod/images/pull"
@@ -110,6 +129,13 @@ path_pattern = "/v{version}/libpod/volumes/json"
 action = "volumes:list"
 resource_type = "Volume"
 resource_from = "wildcard"
+
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/volumes/{id}/exists"
+action = "volumes:inspect"
+resource_type = "Volume"
+resource_from = "path:id"
 
 # Network operations
 [[routes]]

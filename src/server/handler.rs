@@ -140,7 +140,22 @@ pub async fn handle_request(
         early_body.as_deref().unwrap_or(b""),
         &route_match.resource_type,
     )?;
-    let resource = ResourceRef::new(&route_match.resource_type, &resource_id);
+    let mut resource = ResourceRef::new(&route_match.resource_type, &resource_id);
+    match route_match.route.enrich.as_deref() {
+        None => {}
+        Some("container") => {
+            let version = route_match.params.get("version").cloned().unwrap_or_default();
+            if let Some((name, labels)) =
+                crate::server::enrich::resolve_container(&state.proxy, &version, &resource_id).await?
+            {
+                resource.id = name;
+                resource.tags = labels;
+            }
+        }
+        Some(other) => {
+            return Err(AppError::RouteMapping(format!("unknown enrich {other:?}")));
+        }
+    }
     eval::evaluate(
         &state.cedar_engine,
         &principal,
@@ -171,7 +186,7 @@ pub async fn handle_request(
             principal_type = %principal.entity_type,
             action = %route_match.action,
             resource_type = %route_match.resource_type,
-            resource_id = %resource_id,
+            resource_id = %resource.id,
             "Request authorized"
         );
     }
@@ -227,13 +242,14 @@ mod tests {
     #[tokio::test]
     async fn github_token_end_to_end_through_handler() {
         let h = Harness::start(START_POLICY, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/containers/app-web/json", 200, serde_json::json!({"Name":"app-web","Config":{"Labels":{}}}));
         h.respond("POST", "/v5.0.0/libpod/containers/app-web/start", 204, serde_json::Value::Null);
         let t = h.gh_token("myorg/app", "me");
         let (status, _) = h
             .send("POST", "/v5.0.0/libpod/containers/app-web/start", Some(&t), "")
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let reqs = h.upstream_requests();
+        let reqs: Vec<_> = h.upstream_requests().into_iter().filter(|r| r.method == "POST").collect();
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].method, "POST");
         assert_eq!(reqs[0].path_and_query, "/v5.0.0/libpod/containers/app-web/start");
@@ -244,12 +260,13 @@ mod tests {
     #[tokio::test]
     async fn service_token_not_allowed_by_workflow_policy() {
         let h = Harness::start(START_POLICY, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/containers/app-web/json", 200, serde_json::json!({"Name":"app-web","Config":{"Labels":{}}}));
         let t = h.finxul_token("finxul-ai-backend");
         let (status, _) = h
             .send("POST", "/v5.0.0/libpod/containers/app-web/start", Some(&t), "")
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(h.upstream_requests().is_empty());
+        assert!(h.upstream_requests().iter().all(|r| r.method == "GET"));
     }
 
     #[tokio::test]
@@ -458,5 +475,98 @@ when { principal.repository == "waltervargas/pong" && resource.name like "walter
             .match_request("GET", "/v5.0.0/libpod/secrets/finxul-ai-x/json", &QueryParams::default())
             .unwrap();
         assert_eq!(r.action, "secrets:inspect");
+    }
+}
+
+#[cfg(test)]
+mod enrich_tests {
+    use crate::server::test_harness::{Harness, ROUTES};
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    const POLICIES: &str = r#"
+forbid (principal is Permitd::Workflow, action, resource)
+when { resource.name like "finxul-*" };
+permit (principal is Permitd::Workflow, action == Permitd::Action::"containers:stop", resource)
+when { principal.repository == "waltervargas/pong" };
+permit (principal is Permitd::Service,
+  action in [Permitd::Action::"containers:start", Permitd::Action::"containers:stop", Permitd::Action::"containers:restart"],
+  resource is Permitd::Container)
+when { principal.sub == "finxul-ai-backend" && resource.hasTag("finxul.ai/project") };
+permit (principal is Permitd::Service, action in [Permitd::Action::"images:pull", Permitd::Action::"images:inspect"], resource)
+when { principal.sub == "finxul-ai-backend" && resource.name like "ghcr.io/berriai/litellm@sha256:*" };
+"#;
+
+    fn stop_count(h: &Harness, name: &str) -> usize {
+        h.upstream_requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path_and_query.starts_with(&format!("/v5.0.0/libpod/containers/{name}/stop")))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn stop_labelled_consumer_allowed_for_finxul() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/containers/blog-summarizer/json", 200,
+            json!({"Name":"blog-summarizer","Config":{"Labels":{"finxul.ai/project":"home/blog"}}}));
+        h.respond("POST", "/v5.0.0/libpod/containers/blog-summarizer/stop", 204, json!(null));
+        let t = h.finxul_token("finxul-ai-backend");
+        let (s, _) = h.send("POST", "/v5.0.0/libpod/containers/blog-summarizer/stop?timeout=10", Some(&t), "").await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(stop_count(&h, "blog-summarizer"), 1);
+        let (s, _) = h.send("POST", "/v5.0.0/libpod/containers/blog-summarizer/restart", Some(&t), "").await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn stop_unlabelled_container_denied_for_finxul() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/containers/pong-db/json", 200,
+            json!({"Name":"pong-db","Config":{"Labels":{"app":"pong"}}}));
+        let t = h.finxul_token("finxul-ai-backend");
+        let (s, _) = h.send("POST", "/v5.0.0/libpod/containers/pong-db/stop", Some(&t), "").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(stop_count(&h, "pong-db"), 0);
+    }
+
+    #[tokio::test]
+    async fn container_id_resolves_to_name() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/containers/3f2a/json", 200,
+            json!({"Name":"finxul-home-litellm","Config":{"Labels":{}}}));
+        let t = h.gh_token("waltervargas/pong", "waltervargas");
+        let (s, _) = h.send("POST", "/v5.0.0/libpod/containers/3f2a/stop", Some(&t), "").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(stop_count(&h, "3f2a"), 0);
+    }
+
+    #[tokio::test]
+    async fn missing_container_authorizes_on_given_name() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/containers/", 404, json!({}));
+        let t = h.gh_token("waltervargas/pong", "waltervargas");
+        let (s, _) = h.send("POST", "/v5.0.0/libpod/containers/waltervargas-pong-x/stop", Some(&t), "").await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn inspect_failure_is_502_not_forwarded() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/containers/", 500, json!({}));
+        let t = h.finxul_token("finxul-ai-backend");
+        let (s, _) = h.send("POST", "/v5.0.0/libpod/containers/blog-summarizer/stop", Some(&t), "").await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert_eq!(stop_count(&h, "blog-summarizer"), 0);
+    }
+
+    #[tokio::test]
+    async fn image_exists_path_with_encoded_slashes() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        let t = h.finxul_token("finxul-ai-backend");
+        let hex = "a11ca32c8f069961d590a938c29c86ec4afafdb7c77690e8ef49de93b3bc4943";
+        let path = format!("/v5.0.0/libpod/images/ghcr.io%2Fberriai%2Flitellm%40sha256%3A{hex}/exists");
+        assert_eq!(h.send("GET", &path, Some(&t), "").await.0, StatusCode::OK);
+        let other = "/v5.0.0/libpod/images/docker.io%2Flibrary%2Falpine%3Alatest/exists";
+        assert_eq!(h.send("GET", other, Some(&t), "").await.0, StatusCode::FORBIDDEN);
     }
 }
