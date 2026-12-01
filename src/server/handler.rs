@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use crate::cedar::eval;
 use crate::error::AppError;
-use crate::jwt::validation::JwtValidator;
+use crate::cedar::entities::ResourceRef;
+use crate::jwt::validation::MultiIssuerValidator;
 use crate::proxy::upstream::UnixSocketProxy;
 use crate::routing::matcher::RouteMatcher;
 use crate::routing::resource::extract_resource;
 
 pub struct AppState {
-    pub jwt_validator: JwtValidator,
+    pub jwt_validator: MultiIssuerValidator,
     pub cedar_engine: crate::cedar::engine::CedarEngine,
     pub route_matcher: RouteMatcher,
     pub proxy: UnixSocketProxy,
@@ -72,7 +73,7 @@ pub async fn handle_request(
             return Err(AppError::Unauthorized);
         }
     };
-    let claims = match state.jwt_validator.validate(token).await {
+    let principal = match state.jwt_validator.validate(token).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(
@@ -87,7 +88,7 @@ pub async fn handle_request(
     };
 
     if state.log_jwt_claims {
-        tracing::debug!(claims = ?claims, "JWT claims");
+        tracing::debug!(principal = ?principal, "JWT principal");
     }
 
     let route_match = match state.route_matcher.match_request(&method, &path) {
@@ -96,8 +97,8 @@ pub async fn handle_request(
             tracing::warn!(
                 method = %method,
                 path = %path,
-                principal = %claims.repository,
-                actor = %claims.actor,
+                principal = %principal.id,
+                principal_type = %principal.entity_type,
                 "No matching route for request"
             );
             return Err(AppError::NoRouteMatch);
@@ -105,18 +106,19 @@ pub async fn handle_request(
     };
     let resource_id = extract_resource(&route_match.resource_from, &route_match.params, &query, "");
 
+    let resource = ResourceRef::new(&route_match.resource_type, &resource_id);
     eval::evaluate(
         &state.cedar_engine,
-        &claims,
+        &principal,
         &route_match.action,
-        &route_match.resource_type,
-        &resource_id,
+        &resource,
         state.log_denied,
     )?;
 
     if state.log_authorized {
         tracing::info!(
-            principal = %claims.repository,
+            principal = %principal.id,
+            principal_type = %principal.entity_type,
             action = %route_match.action,
             resource_type = %route_match.resource_type,
             resource_id = %resource_id,
@@ -143,8 +145,8 @@ pub async fn handle_request(
         tracing::warn!(
             method = %method,
             path = %path,
-            principal = %claims.repository,
-            actor = %claims.actor,
+            principal = %principal.id,
+            principal_type = %principal.entity_type,
             action = %route_match.action,
             upstream_status = %upstream_status,
             "Upstream returned error"

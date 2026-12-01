@@ -24,6 +24,7 @@ thiserror = "2"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace"] }
 bytes = "1"
+base64 = "0.22"
 
 [dev-dependencies]
 wiremock = "0.6"

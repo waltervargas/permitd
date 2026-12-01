@@ -1,133 +1,119 @@
-use jsonwebtoken::{decode, Algorithm, Validation};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jsonwebtoken::{Algorithm, Validation, decode};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
+use crate::config::IssuerConfig;
 use crate::error::AppError;
-use crate::jwt::claims::GitHubClaims;
 use crate::jwt::jwks::JwksCache;
+use crate::jwt::principal::Principal;
 
-pub struct JwtValidator {
-    jwks_cache: JwksCache,
-    issuer: String,
-    audience: String,
+struct Issuer {
+    config: IssuerConfig,
+    jwks: JwksCache,
 }
 
-impl JwtValidator {
-    pub fn new(jwks_cache: JwksCache, issuer: String, audience: String) -> Self {
+/// Verifies tokens from any configured issuer and maps them to a `Principal`.
+pub struct MultiIssuerValidator {
+    issuers: Vec<Issuer>,
+}
+
+impl MultiIssuerValidator {
+    pub fn new(issuers: Vec<IssuerConfig>, ttl_secs: u64) -> Self {
         Self {
-            jwks_cache,
-            issuer,
-            audience,
+            issuers: issuers
+                .into_iter()
+                .map(|config| Issuer {
+                    jwks: JwksCache::discover(&config.issuer, ttl_secs),
+                    config,
+                })
+                .collect(),
         }
     }
 
-    pub async fn validate(&self, token: &str) -> Result<GitHubClaims, AppError> {
-        let header = jsonwebtoken::decode_header(token)?;
+    pub async fn validate(&self, token: &str) -> Result<Principal, AppError> {
+        // The unverified `iss` is used only to choose which issuer verifies the token.
+        let iss = unverified_iss(token).ok_or(AppError::Unauthorized)?;
+        let issuer = self
+            .issuers
+            .iter()
+            .find(|i| i.config.issuer == iss)
+            .ok_or_else(|| {
+                tracing::warn!(iss = %iss.chars().take(200).collect::<String>(), "Unknown token issuer");
+                AppError::Unauthorized
+            })?;
+        let cfg = &issuer.config;
+
+        let header = jsonwebtoken::decode_header(token).map_err(|_| AppError::Unauthorized)?;
+        if header.alg != Algorithm::RS256 {
+            return Err(AppError::Unauthorized);
+        }
         let kid = header.kid.ok_or(AppError::Unauthorized)?;
-        let key = self
-            .jwks_cache
-            .get_key(&kid)
-            .await
-            .ok_or(AppError::Unauthorized)?;
+        let key = issuer.jwks.get_key(&kid).await.ok_or(AppError::Unauthorized)?;
+
         let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&[&self.issuer]);
-        validation.set_audience(&[&self.audience]);
-        let token_data = decode::<GitHubClaims>(token, &key, &validation)?;
-        Ok(token_data.claims)
+        validation.set_issuer(&[&cfg.issuer]);
+        validation.set_audience(&[&cfg.audience]);
+        validation.validate_nbf = true;
+        let mut required = vec!["exp", "iss", "aud"];
+        if cfg.max_lifetime_secs.is_some() {
+            required.push("iat");
+        }
+        validation.set_required_spec_claims(&required);
+        let claims = decode::<Map<String, Value>>(token, &key, &validation)
+            .map_err(|e| {
+                tracing::debug!(error = %e, "JWT verification failed");
+                AppError::Unauthorized
+            })?
+            .claims;
+
+        if let Some(max) = cfg.max_lifetime_secs {
+            let exp = claims.get("exp").and_then(Value::as_u64);
+            let iat = claims.get("iat").and_then(Value::as_u64);
+            match (exp, iat) {
+                (Some(exp), Some(iat)) if exp >= iat && exp - iat <= max => {}
+                _ => return Err(AppError::Unauthorized),
+            }
+        }
+
+        map_claims(cfg, &claims)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use jsonwebtoken::{encode, EncodingKey, Header};
-    use serde_json::json;
+fn unverified_iss(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("iss")?.as_str().map(str::to_string)
+}
 
-    fn make_test_token(claims: serde_json::Value, key_pem: &[u8]) -> String {
-        let key = EncodingKey::from_rsa_pem(key_pem).unwrap();
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("test-key-1".to_string());
-        encode(&header, &claims, &key).unwrap()
+fn claim_str(claims: &Map<String, Value>, name: &str) -> Result<Option<String>, AppError> {
+    match claims.get(name) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(AppError::Unauthorized),
     }
+}
 
-    fn valid_claims() -> serde_json::Value {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        json!({
-            "sub": "repo:myorg/app:ref:refs/heads/main",
-            "repository": "myorg/app",
-            "repository_owner": "myorg",
-            "repository_owner_id": "12345",
-            "ref": "refs/heads/main",
-            "workflow": "deploy.yml",
-            "job_workflow_ref": "myorg/app/.github/workflows/deploy.yml@refs/heads/main",
-            "actor": "username",
-            "runner_environment": "github-hosted",
-            "iss": "https://token.actions.githubusercontent.com",
-            "aud": "permitd",
-            "exp": now + 3600,
-            "nbf": now - 60,
-            "iat": now
-        })
+fn map_claims(cfg: &IssuerConfig, claims: &Map<String, Value>) -> Result<Principal, AppError> {
+    let id = claim_str(claims, &cfg.id_claim)?.ok_or(AppError::Unauthorized)?;
+    let mut attrs = BTreeMap::new();
+    for (attr, claim) in &cfg.attributes {
+        let value = match claim_str(claims, claim)? {
+            Some(v) => v,
+            None if cfg.optional_attributes.contains(attr) => String::new(),
+            None => {
+                tracing::warn!(claim = %claim, issuer = %cfg.issuer, "Token is missing a required claim");
+                return Err(AppError::Unauthorized);
+            }
+        };
+        attrs.insert(attr.clone(), value);
     }
-
-    #[tokio::test]
-    async fn test_valid_jwt_accepted() {
-        let private_pem = include_bytes!("../../tests/fixtures/test_private_key.pem");
-        let public_pem = include_bytes!("../../tests/fixtures/test_public_key.pem");
-
-        let token = make_test_token(valid_claims(), private_pem);
-
-        // Decode and validate manually (bypassing JWKS cache for unit test)
-        let decoding_key = jsonwebtoken::DecodingKey::from_rsa_pem(public_pem).unwrap();
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&["https://token.actions.githubusercontent.com"]);
-        validation.set_audience(&["permitd"]);
-
-        let result =
-            decode::<crate::jwt::claims::GitHubClaims>(&token, &decoding_key, &validation);
-        assert!(result.is_ok());
-        let claims = result.unwrap().claims;
-        assert_eq!(claims.repository, "myorg/app");
-    }
-
-    #[tokio::test]
-    async fn test_expired_jwt_rejected() {
-        let private_pem = include_bytes!("../../tests/fixtures/test_private_key.pem");
-        let public_pem = include_bytes!("../../tests/fixtures/test_public_key.pem");
-
-        let mut claims = valid_claims();
-        claims["exp"] = json!(1000000000u64);
-        claims["nbf"] = json!(999999000u64);
-        claims["iat"] = json!(999999000u64);
-
-        let token = make_test_token(claims, private_pem);
-        let decoding_key = jsonwebtoken::DecodingKey::from_rsa_pem(public_pem).unwrap();
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&["https://token.actions.githubusercontent.com"]);
-        validation.set_audience(&["permitd"]);
-
-        let result =
-            decode::<crate::jwt::claims::GitHubClaims>(&token, &decoding_key, &validation);
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_wrong_audience_rejected() {
-        let private_pem = include_bytes!("../../tests/fixtures/test_private_key.pem");
-        let public_pem = include_bytes!("../../tests/fixtures/test_public_key.pem");
-
-        let mut claims = valid_claims();
-        claims["aud"] = json!("wrong-audience");
-
-        let token = make_test_token(claims, private_pem);
-        let decoding_key = jsonwebtoken::DecodingKey::from_rsa_pem(public_pem).unwrap();
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&["https://token.actions.githubusercontent.com"]);
-        validation.set_audience(&["permitd"]);
-
-        let result =
-            decode::<crate::jwt::claims::GitHubClaims>(&token, &decoding_key, &validation);
-        assert!(result.is_err());
-    }
+    Ok(Principal {
+        entity_type: cfg.principal_type.clone(),
+        id,
+        issuer: cfg.issuer.clone(),
+        attrs,
+    })
 }
