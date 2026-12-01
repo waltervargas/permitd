@@ -24,3 +24,12 @@ forbid (
 unless {
     principal.issuer == "https://ai.walt3r.dev" && principal.sub == "finxul-ai-backend"
 };
+
+// Only Finxul reads secret values (spec §6.1.6).
+forbid (principal is Permitd::Workflow, action == Permitd::Action::"secrets:reveal", resource);
+
+// Workflows never touch finxul-* objects, except mounting a finxul-ai-* project key
+// (each project's own policy still has to permit that).
+forbid (principal is Permitd::Workflow, action, resource)
+when { resource.name like "finxul-*" }
+unless { action == Permitd::Action::"secrets:use" && resource.name like "finxul-ai-*" };

@@ -5,9 +5,25 @@ listen_addr = "0.0.0.0:8080"
 socket_path = "/run/podman/podman.sock"
 
 [oidc]
+jwks_cache_ttl_secs = 3600
+
+# GitHub Actions deploy workflows -> Permitd::Workflow
+[[oidc.issuers]]
 issuer = "https://token.actions.githubusercontent.com"
 audience = "permitd"
-jwks_cache_ttl_secs = 3600
+principal_type = "Permitd::Workflow"
+id_claim = "repository"
+attributes = { repository = "repository", repository_owner = "repository_owner", ref = "ref", workflow_ref = "job_workflow_ref", actor = "actor", environment = "environment", runner_environment = "runner_environment" }
+optional_attributes = ["environment"]
+
+# Finxul AI backend -> Permitd::Service
+[[oidc.issuers]]
+issuer = "https://ai.walt3r.dev"
+audience = "permitd"
+principal_type = "Permitd::Service"
+id_claim = "sub"
+attributes = { issuer = "iss", sub = "sub" }
+max_lifetime_secs = 3600
 
 [cedar]
 schema_path = "/etc/permitd/schema.cedarschema"

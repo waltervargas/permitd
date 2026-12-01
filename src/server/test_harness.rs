@@ -56,6 +56,15 @@ pub struct Harness {
 impl Harness {
     /// `policies` may contain `{FINXUL_ISSUER}`, replaced by the Finxul mock's URI.
     pub async fn start(policies: &str, routes_toml: &str) -> Harness {
+        Self::start_with_upstream(policies, routes_toml, None).await
+    }
+
+    /// Like `start`, but proxies to a real upstream socket when `socket` is given.
+    pub async fn start_with_upstream(
+        policies: &str,
+        routes_toml: &str,
+        socket: Option<std::path::PathBuf>,
+    ) -> Harness {
         let jwks: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/test_jwks.json")).unwrap();
         let gh = mock_issuer(jwks.clone()).await;
@@ -65,13 +74,19 @@ impl Harness {
         let routes: RouteMapping = toml::from_str(routes_toml).expect("routes parse");
 
         let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("podman.sock");
         let upstream = Upstream::default();
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let fake = axum::Router::new()
-            .fallback(fake_podman)
-            .with_state(upstream.clone());
-        tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+        let sock = match socket {
+            Some(real) => real,
+            None => {
+                let sock = dir.path().join("podman.sock");
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let fake = axum::Router::new()
+                    .fallback(fake_podman)
+                    .with_state(upstream.clone());
+                tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+                sock
+            }
+        };
 
         let state = Arc::new(AppState {
             jwt_validator: MultiIssuerValidator::new(
@@ -120,7 +135,11 @@ impl Harness {
         token: Option<&str>,
         body: impl Into<Body>,
     ) -> (StatusCode, Value) {
-        let mut req = Request::builder().method(method).uri(path_and_query);
+        // Like a real client behind Traefik; Go's server rejects requests without Host.
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path_and_query)
+            .header("host", "apps.walt3r.dev");
         if let Some(t) = token {
             req = req.header("authorization", format!("Bearer {t}"));
         }

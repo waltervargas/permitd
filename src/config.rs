@@ -215,7 +215,7 @@ log_jwt_claims = false
 
     #[test]
     fn legacy_oidc_config_maps_to_github_issuer() {
-        let config: AppConfig = toml::from_str(include_str!("../examples/config.toml")).unwrap();
+        let config: AppConfig = toml::from_str(include_str!("../tests/fixtures/legacy_config.toml")).unwrap();
         assert_eq!(
             config.oidc.issuers().unwrap(),
             vec![github_actions_issuer("https://token.actions.githubusercontent.com", "permitd")]
@@ -282,5 +282,14 @@ max_lifetime_secs = 3600
         let config: AppConfig =
             toml::from_str(&format!("{BASE}\n[oidc]\njwks_cache_ttl_secs = 5\n")).unwrap();
         assert!(config.oidc.issuers().is_err());
+    }
+
+    #[test]
+    fn example_config_is_multi_issuer() {
+        let config: AppConfig = toml::from_str(include_str!("../examples/config.toml")).unwrap();
+        let issuers = config.oidc.issuers().unwrap();
+        assert_eq!(issuers.len(), 2);
+        assert_eq!(issuers[1].issuer, "https://ai.walt3r.dev");
+        assert!(!config.oidc.is_legacy());
     }
 }

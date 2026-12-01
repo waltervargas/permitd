@@ -6,6 +6,8 @@ mod jwt;
 mod proxy;
 mod routing;
 mod server;
+#[cfg(test)]
+mod it_podman;
 
 use clap::Parser;
 use cli::{Cli, Commands};
