@@ -163,3 +163,49 @@ pub async fn handle_request(
 
     Ok(Response::from_parts(resp_parts, Body::new(body)))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::server::test_harness::{Harness, ROUTES};
+    use axum::http::StatusCode;
+
+    const START_POLICY: &str = r#"permit(principal is Permitd::Workflow, action == Permitd::Action::"containers:start", resource) when { principal.repository == "myorg/app" && resource.name like "app-*" };"#;
+
+    #[tokio::test]
+    async fn github_token_end_to_end_through_handler() {
+        let h = Harness::start(START_POLICY, ROUTES).await;
+        h.respond("POST", "/v5.0.0/libpod/containers/app-web/start", 204, serde_json::Value::Null);
+        let t = h.gh_token("myorg/app", "me");
+        let (status, _) = h
+            .send("POST", "/v5.0.0/libpod/containers/app-web/start", Some(&t), "")
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let reqs = h.upstream_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path_and_query, "/v5.0.0/libpod/containers/app-web/start");
+        assert!(reqs[0].body.is_empty());
+        assert!(reqs[0].headers.iter().all(|(k, _)| k != "authorization"));
+    }
+
+    #[tokio::test]
+    async fn service_token_not_allowed_by_workflow_policy() {
+        let h = Harness::start(START_POLICY, ROUTES).await;
+        let t = h.finxul_token("finxul-ai-backend");
+        let (status, _) = h
+            .send("POST", "/v5.0.0/libpod/containers/app-web/start", Some(&t), "")
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(h.upstream_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_bearer_is_401() {
+        let h = Harness::start(START_POLICY, ROUTES).await;
+        let (status, _) = h
+            .send("POST", "/v5.0.0/libpod/containers/app-web/start", None, "")
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(h.upstream_requests().is_empty());
+    }
+}
