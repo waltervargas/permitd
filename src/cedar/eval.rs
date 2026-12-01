@@ -28,8 +28,15 @@ pub fn evaluate(
         .is_authorized(&request, &engine.policy_set, &entities);
     let errors: Vec<String> = response.diagnostics().errors().map(|e| e.to_string()).collect();
     if !errors.is_empty() {
-        // With strict validation this should not happen; an erroring policy is skipped by Cedar.
-        tracing::error!(policy_errors = ?errors, "Cedar policy evaluation errors");
+        // Cedar skips a policy that errors, which can drop a forbid. Any error denies.
+        tracing::error!(
+            principal = %p.id,
+            action = %action,
+            resource_id = %r.id,
+            policy_errors = ?errors,
+            "Cedar policy evaluation errors; denying"
+        );
+        return Err(AppError::Forbidden);
     }
     match response.decision() {
         Decision::Allow => Ok(()),
@@ -93,5 +100,16 @@ mod tests {
         let engine = CedarEngine::from_str(include_str!("../../schema.cedarschema"), POLICY).unwrap();
         let r = evaluate(&engine, &workflow("otherorg/app"), "containers:list", &ResourceRef::new("Container", "*"), true);
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn evaluation_error_denies() {
+        // Strict validation accepts Long overflow; Cedar skips an erroring forbid.
+        let policies = r#"
+permit(principal, action, resource);
+forbid(principal, action, resource) when { 9223372036854775807 + 1 > 0 };"#;
+        let engine = CedarEngine::from_str(include_str!("../../schema.cedarschema"), policies).unwrap();
+        let r = evaluate(&engine, &workflow("myorg/app"), "containers:list", &ResourceRef::new("Container", "*"), true);
+        assert!(matches!(r, Err(AppError::Forbidden)), "{r:?}");
     }
 }

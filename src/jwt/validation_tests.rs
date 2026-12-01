@@ -274,3 +274,72 @@ async fn unknown_kid_refetches_once_per_minute() {
     );
     assert_eq!(keys_fetches().await, 2);
 }
+
+#[tokio::test]
+async fn failed_refresh_backs_off() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let v = MultiIssuerValidator::new(vec![service_issuer(&server.uri())], 3600);
+    let t = sign(KEY1, Some("test-key-1"), &svc_claims(&server.uri(), "finxul-ai-backend", 600));
+    for _ in 0..3 {
+        unauthorized(v.validate(&t).await);
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1, "one attempt, then back off");
+}
+
+#[tokio::test]
+async fn jwks_redirects_not_followed() {
+    let server = MockServer::start().await;
+    mount_discovery(&server, &server.uri(), &format!("{}/keys", server.uri())).await;
+    Mock::given(method("GET"))
+        .and(path("/keys"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", format!("{}/real", server.uri())))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/real"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::from_str::<Value>(JWKS1).unwrap()))
+        .mount(&server)
+        .await;
+    let v = MultiIssuerValidator::new(vec![service_issuer(&server.uri())], 3600);
+    let t = sign(KEY1, Some("test-key-1"), &svc_claims(&server.uri(), "finxul-ai-backend", 600));
+    unauthorized(v.validate(&t).await);
+}
+
+#[tokio::test]
+async fn refresh_does_not_block_other_requests() {
+    // A slow issuer must not hold up verification against keys already cached.
+    let server = MockServer::start().await;
+    mount_discovery(&server, &server.uri(), &format!("{}/keys", server.uri())).await;
+    Mock::given(method("GET"))
+        .and(path("/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::from_str::<Value>(JWKS1).unwrap()))
+        .mount(&server)
+        .await;
+    let v = std::sync::Arc::new(MultiIssuerValidator::new(vec![service_issuer(&server.uri())], 3600));
+    let good = sign(KEY1, Some("test-key-1"), &svc_claims(&server.uri(), "finxul-ai-backend", 600));
+    v.validate(&good).await.unwrap();
+    // Make the issuer slow, then trigger an unknown-kid refetch in the background.
+    server.reset().await;
+    mount_discovery(&server, &server.uri(), &format!("{}/keys", server.uri())).await;
+    Mock::given(method("GET"))
+        .and(path("/keys"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::from_str::<Value>(JWKS1).unwrap())
+                .set_delay(std::time::Duration::from_secs(3)),
+        )
+        .mount(&server)
+        .await;
+    let v2 = v.clone();
+    let probe = sign(KEY1, Some("nope"), &svc_claims(&server.uri(), "finxul-ai-backend", 600));
+    let bg = tokio::spawn(async move { v2.validate(&probe).await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    v.validate(&good).await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+    let _ = bg.await;
+}

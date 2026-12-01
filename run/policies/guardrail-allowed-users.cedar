@@ -28,8 +28,11 @@ unless {
 // Only Finxul reads secret values (spec §6.1.6).
 forbid (principal is Permitd::Workflow, action == Permitd::Action::"secrets:reveal", resource);
 
-// Workflows never touch finxul-* objects, except mounting a finxul-ai-* project key
-// (each project's own policy still has to permit that).
+// Workflows never act on finxul-* objects by name, except mounting a finxul-ai-* project
+// key (each project's own policy still has to permit that).
+// NOT covered: a container create body can still name finxul-* objects in other fields
+// (bind mounts of the secret store, pid/net/ipc namespaces, volumes_from, volumes,
+// networks, pod). Constraining create bodies is an open owner decision.
 forbid (principal is Permitd::Workflow, action, resource)
 when { resource.name like "finxul-*" }
 unless { action == Permitd::Action::"secrets:use" && resource.name like "finxul-ai-*" };

@@ -125,9 +125,20 @@ pub async fn handle_request(
         }
     };
 
+    // These two checks are keyed on the action, not on route-file flags, so an
+    // outdated routes.toml can't switch them off:
+    // - any `showsecret` key (as podman matches it) turns an inspect into a reveal;
+    // - container create always authorizes every secret it mounts (needs the body).
+    let action = if route_match.action == "secrets:inspect" && query_params.has_key("showsecret") {
+        "secrets:reveal".to_string()
+    } else {
+        route_match.action.clone()
+    };
+    let is_container_create = action == "containers:create";
+
     // Routes that authorize on the body read it (capped) before evaluation.
     let (mut parts, body) = req.into_parts();
-    let (early_body, late_body) = if route_match.route.needs_body() {
+    let (early_body, late_body) = if route_match.route.needs_body() || is_container_create {
         (Some(read_body_limited(body, MAX_INSPECTED_BODY).await?), None)
     } else {
         (None, Some(body))
@@ -159,13 +170,13 @@ pub async fn handle_request(
     eval::evaluate(
         &state.cedar_engine,
         &principal,
-        &route_match.action,
+        &action,
         &resource,
         state.log_denied,
     )?;
 
     // Container create: every secret the container would mount needs `secrets:use`.
-    if route_match.route.body.as_deref() == Some("container_create") {
+    if is_container_create {
         let body = early_body.as_deref().unwrap_or(b"");
         let version = route_match.params.get("version").cloned().unwrap_or_default();
         for reference in container_secret_refs(body)? {
@@ -184,7 +195,7 @@ pub async fn handle_request(
         tracing::info!(
             principal = %principal.id,
             principal_type = %principal.entity_type,
-            action = %route_match.action,
+            action = %action,
             resource_type = %route_match.resource_type,
             resource_id = %resource.id,
             "Request authorized"
@@ -215,7 +226,7 @@ pub async fn handle_request(
             path = %path,
             principal = %principal.id,
             principal_type = %principal.entity_type,
-            action = %route_match.action,
+            action = %action,
             upstream_status = %upstream_status,
             "Upstream returned error"
         );
@@ -223,7 +234,7 @@ pub async fn handle_request(
         tracing::debug!(
             method = %method,
             path = %path,
-            action = %route_match.action,
+            action = %action,
             upstream_status = %upstream_status,
             "Upstream response"
         );
@@ -328,7 +339,7 @@ permit(principal is Permitd::Service, action in [Permitd::Action::"volumes:creat
 }
 
 #[cfg(test)]
-mod secret_tests {
+pub mod secret_tests {
     use crate::routing::matcher::RouteMatcher;
     use crate::routing::mapping::RouteMapping;
 use crate::routing::query::QueryParams;
@@ -568,5 +579,72 @@ when { principal.sub == "finxul-ai-backend" && resource.name like "ghcr.io/berri
         assert_eq!(h.send("GET", &path, Some(&t), "").await.0, StatusCode::OK);
         let other = "/v5.0.0/libpod/images/docker.io%2Flibrary%2Falpine%3Alatest/exists";
         assert_eq!(h.send("GET", other, Some(&t), "").await.0, StatusCode::FORBIDDEN);
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use crate::server::handler::secret_tests::POLICIES;
+    use crate::server::test_harness::{Harness, ROUTES};
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    /// The pre-upgrade routes file: create by wildcard, one secrets/{id}/json route.
+    const OLD_ROUTES: &str = r#"
+[[routes]]
+method = "POST"
+path_pattern = "/v{version}/libpod/containers/create"
+action = "containers:create"
+resource_type = "Container"
+resource_from = "wildcard"
+
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/secrets/{id}/json"
+action = "secrets:inspect"
+resource_type = "Secret"
+resource_from = "path:id"
+"#;
+
+    #[tokio::test]
+    async fn old_routes_file_still_checks_mounted_secrets() {
+        let policies = format!(
+            "{POLICIES}\npermit(principal is Permitd::Workflow, action == Permitd::Action::\"containers:create\", resource) when {{ principal.repository == \"waltervargas/pong\" }};"
+        );
+        let h = Harness::start(&policies, OLD_ROUTES).await;
+        h.respond("GET", "/v5.0.0/libpod/secrets/", 404, json!({}));
+        let t = h.gh_token("waltervargas/pong", "waltervargas");
+        let body = json!({"name":"waltervargas-pong-web","secret_env":{"K":"finxul-gw-home-master-key"}}).to_string();
+        let (s, _) = h.send("POST", "/v5.0.0/libpod/containers/create", Some(&t), body).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(h.upstream_requests().iter().all(|r| r.method == "GET"));
+    }
+
+    #[tokio::test]
+    async fn showsecret_is_reveal_even_on_an_inspect_route() {
+        let policies = format!(
+            "{POLICIES}\npermit(principal is Permitd::Workflow, action == Permitd::Action::\"secrets:inspect\", resource) when {{ principal.repository == \"waltervargas/pong\" && resource.name == \"pong-db\" }};"
+        );
+        for routes in [OLD_ROUTES, ROUTES] {
+            let h = Harness::start(&policies, routes).await;
+            let t = h.gh_token("waltervargas/pong", "waltervargas");
+            assert_eq!(h.send("GET", "/v5.0.0/libpod/secrets/pong-db/json", Some(&t), "").await.0, StatusCode::OK);
+            for q in ["showsecret=true", "%C5%BFhowsecret=true", "ShowSecret=1"] {
+                let (s, _) = h.send("GET", &format!("/v5.0.0/libpod/secrets/pong-db/json?{q}"), Some(&t), "").await;
+                assert_eq!(s, StatusCode::FORBIDDEN, "{q}");
+            }
+            assert_eq!(h.upstream_requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn image_pull_reference_case_variant_is_400() {
+        let h = Harness::start(POLICIES, ROUTES).await;
+        let t = h.gh_token("waltervargas/pong", "waltervargas");
+        let (s, _) = h
+            .send("POST", "/v5.0.0/libpod/images/pull?reference=ghcr.io/waltervargas/pong:1&Reference=docker.io/attacker/miner", Some(&t), "")
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(h.upstream_requests().is_empty());
     }
 }

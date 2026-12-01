@@ -1,6 +1,7 @@
 use percent_encoding::percent_decode_str;
 
 use crate::error::AppError;
+use crate::routing::body::fold_key;
 
 /// Query parameters decoded the way Go's `url.ParseQuery` decodes them.
 #[derive(Debug, Clone, Default)]
@@ -45,10 +46,12 @@ impl QueryParams {
         Ok(QueryParams { pairs })
     }
 
-    /// The value of `key` (exact, decoded). More than one value is ambiguous: podman's
-    /// decoder keeps the last one, so permitd refuses rather than authorize the first.
+    /// The value of `key`. Keys are compared as podman's gorilla/schema compares them
+    /// (`strings.EqualFold`, see `fold_key`). More than one matching pair is ambiguous:
+    /// podman keeps the last value of a random-order map walk, so permitd refuses.
     pub fn single(&self, key: &str) -> Result<Option<String>, AppError> {
-        let mut values = self.pairs.iter().filter(|(k, _)| k == key);
+        let want = fold_key(key);
+        let mut values = self.pairs.iter().filter(|(k, _)| fold_key(k) == want);
         let first = values.next().map(|(_, v)| v.clone());
         if values.next().is_some() {
             return Err(AppError::BadRequest(format!("duplicate query parameter {key:?}")));
@@ -56,9 +59,10 @@ impl QueryParams {
         Ok(first)
     }
 
-    /// Whether `key` is present, comparing decoded keys case-insensitively.
+    /// Whether `key` is present, comparing decoded keys as gorilla/schema does.
     pub fn has_key(&self, key: &str) -> bool {
-        self.pairs.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
+        let want = fold_key(key);
+        self.pairs.iter().any(|(k, _)| fold_key(k) == want)
     }
 }
 
@@ -95,5 +99,22 @@ mod tests {
         assert!(QueryParams::parse("name=%zz").is_err());
         assert!(QueryParams::parse("name=a;name=b").is_err());
         assert!(QueryParams::parse("name=%ff").is_err()); // not UTF-8
+    }
+
+    #[test]
+    fn query_keys_fold_like_gorilla_schema() {
+        // gorilla/schema matches keys with strings.EqualFold, in random map order.
+        let q = QueryParams::parse("reference=ghcr.io/ok&Reference=evil").unwrap();
+        assert!(matches!(q.single("reference"), Err(AppError::BadRequest(_))));
+        let q = QueryParams::parse("REFERENCE=docker.io/x").unwrap();
+        assert_eq!(q.single("reference").unwrap().as_deref(), Some("docker.io/x"));
+        assert!(QueryParams::parse("%C5%BFhowsecret=1").unwrap().has_key("showsecret"));
+        assert!(QueryParams::parse("show%C5%BFecret=true").unwrap().has_key("showsecret"));
+        let q = QueryParams::parse("name=a&%C5%BF=b&nam%E2%84%AA=c").unwrap();
+        assert_eq!(q.single("name").unwrap().as_deref(), Some("a"));
+        assert!(matches!(
+            QueryParams::parse("name=a&nAmE=c").unwrap().single("name"),
+            Err(AppError::BadRequest(_))
+        ));
     }
 }
