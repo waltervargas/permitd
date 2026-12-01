@@ -6,12 +6,13 @@ mod jwt;
 mod proxy;
 mod routing;
 mod server;
+#[cfg(test)]
+mod it_podman;
 
-use axum::{routing::get, Router};
 use clap::Parser;
 use cli::{Cli, Commands};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use tower_http::trace::TraceLayer;
 
 #[tokio::main]
 async fn main() {
@@ -42,6 +43,8 @@ async fn main() {
             resource_type,
             git_ref,
             owner,
+            principal_type,
+            attr,
         } => {
             if let Err(e) = check(
                 &config_path,
@@ -51,6 +54,8 @@ async fn main() {
                 &resource_type,
                 &git_ref,
                 owner.as_deref(),
+                &principal_type,
+                &attr,
             ) {
                 eprintln!("Check failed: {}", e);
                 std::process::exit(1);
@@ -77,14 +82,15 @@ async fn serve(config_path: &str) -> Result<(), error::AppError> {
     let route_mapping = routing::mapping::RouteMapping::load(&config.routes.mapping_file)?;
     let route_matcher = routing::matcher::RouteMatcher::new(route_mapping.routes);
 
-    tracing::info!("Initializing JWKS cache...");
-    let jwks_cache =
-        jwt::jwks::JwksCache::new(&config.oidc.issuer, config.oidc.jwks_cache_ttl_secs);
-    let jwt_validator = jwt::validation::JwtValidator::new(
-        jwks_cache,
-        config.oidc.issuer.clone(),
-        config.oidc.audience.clone(),
-    );
+    let issuers = config.oidc.issuers()?;
+    if config.oidc.is_legacy() {
+        tracing::warn!("[oidc] issuer/audience is deprecated; use [[oidc.issuers]]");
+    }
+    for i in &issuers {
+        tracing::info!(issuer = %i.issuer, principal_type = %i.principal_type, audience = %i.audience, "Trusted issuer");
+    }
+    let jwt_validator =
+        jwt::validation::MultiIssuerValidator::new(issuers, config.oidc.jwks_cache_ttl_secs);
 
     let proxy = proxy::upstream::UnixSocketProxy::new(config.upstream.socket_path.clone());
 
@@ -98,12 +104,7 @@ async fn serve(config_path: &str) -> Result<(), error::AppError> {
         log_jwt_claims: config.logging.log_jwt_claims,
     });
 
-    let app = Router::new()
-        .route("/healthz", get(server::handler::health_check))
-        .route("/readyz", get(server::handler::health_check))
-        .fallback(server::handler::handle_request)
-        .with_state(state)
-        .layer(TraceLayer::new_for_http());
+    let app = server::app(state);
 
     let listener = tokio::net::TcpListener::bind(&config.server.listen_addr)
         .await
@@ -132,6 +133,7 @@ fn validate(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check(
     config_path: &str,
     principal: &str,
@@ -140,32 +142,54 @@ fn check(
     resource_type: &str,
     git_ref: &str,
     owner: Option<&str>,
+    principal_type: &str,
+    extra_attrs: &[String],
 ) -> Result<(), error::AppError> {
     let config = config::AppConfig::load(config_path)?;
     let engine =
         cedar::engine::CedarEngine::load(&config.cedar.schema_path, &config.cedar.policy_dir)?;
-    let owner = owner.unwrap_or_else(|| principal.split('/').next().unwrap_or(principal));
-    let claims = jwt::claims::GitHubClaims {
-        sub: format!("repo:{}:ref:{}", principal, git_ref),
-        repository: principal.to_string(),
-        repository_owner: owner.to_string(),
-        repository_owner_id: "0".to_string(),
-        git_ref: git_ref.to_string(),
-        workflow: "check".to_string(),
-        job_workflow_ref: format!(
-            "{}/.github/workflows/check.yml@{}",
-            principal, git_ref
-        ),
-        actor: "permitd-check".to_string(),
-        environment: None,
-        runner_environment: "self-hosted".to_string(),
-        iss: String::new(),
-        aud: String::new(),
-        exp: 0,
-        nbf: 0,
-        iat: 0,
+    let mut attrs: BTreeMap<String, String> = match principal_type {
+        "Workflow" => {
+            let owner = owner.unwrap_or_else(|| principal.split('/').next().unwrap_or(principal));
+            [
+                ("repository", principal.to_string()),
+                ("repository_owner", owner.to_string()),
+                ("ref", git_ref.to_string()),
+                ("workflow_ref", format!("{principal}/.github/workflows/check.yml@{git_ref}")),
+                ("actor", "permitd-check".to_string()),
+                ("environment", String::new()),
+                ("runner_environment", "self-hosted".to_string()),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect()
+        }
+        "Service" => [
+            ("issuer".to_string(), "https://ai.walt3r.dev".to_string()),
+            ("sub".to_string(), principal.to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        other => {
+            return Err(error::AppError::Config(format!(
+                "--principal-type must be Workflow or Service, got {other}"
+            )));
+        }
     };
-    match cedar::eval::evaluate(&engine, &claims, action, resource_type, resource, true) {
+    for kv in extra_attrs {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| error::AppError::Config(format!("--attr expects key=value: {kv}")))?;
+        attrs.insert(k.to_string(), v.to_string());
+    }
+    let p = jwt::principal::Principal {
+        entity_type: format!("Permitd::{principal_type}"),
+        id: principal.to_string(),
+        issuer: attrs.get("issuer").cloned().unwrap_or_default(),
+        attrs,
+    };
+    let r = cedar::entities::ResourceRef::new(resource_type, resource);
+    match cedar::eval::evaluate(&engine, &p, action, &r, true) {
         Ok(()) => {
             println!(
                 "ALLOW: {} -> {} on {}::{}",
@@ -194,8 +218,8 @@ fn list_routes(mapping_path: &str, format: &str) -> Result<(), error::AppError> 
         ),
         _ => {
             println!(
-                "{:<8} {:<50} {:<25} {:<12} {}",
-                "METHOD", "PATTERN", "ACTION", "RESOURCE", "EXTRACT"
+                "{:<8} {:<50} {:<25} {:<12} EXTRACT",
+                "METHOD", "PATTERN", "ACTION", "RESOURCE"
             );
             println!("{}", "-".repeat(110));
             for r in &mapping.routes {

@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
 use crate::routing::mapping::RouteConfig;
+use crate::routing::query::QueryParams;
 
 pub struct RouteMatcher {
     routes: Vec<RouteConfig>,
 }
 
 pub struct RouteMatch {
+    pub route: RouteConfig,
     pub action: String,
     pub resource_type: String,
     pub resource_from: String,
@@ -18,13 +20,19 @@ impl RouteMatcher {
         Self { routes }
     }
 
-    pub fn match_request(&self, method: &str, path: &str) -> Option<RouteMatch> {
+    pub fn match_request(&self, method: &str, path: &str, q: &QueryParams) -> Option<RouteMatch> {
         for route in &self.routes {
             if !route.method.eq_ignore_ascii_case(method) {
                 continue;
             }
+            if route.query_present.as_deref().is_some_and(|k| !q.has_key(k))
+                || route.query_absent.as_deref().is_some_and(|k| q.has_key(k))
+            {
+                continue;
+            }
             if let Some(params) = Self::match_pattern(&route.path_pattern, path) {
                 return Some(RouteMatch {
+                    route: route.clone(),
                     action: route.action.clone(),
                     resource_type: route.resource_type.clone(),
                     resource_from: route.resource_from.clone(),
@@ -73,6 +81,10 @@ mod tests {
             action: action.into(),
             resource_type: "Container".into(),
             resource_from: "path:id".into(),
+            query_present: None,
+            query_absent: None,
+            enrich: None,
+            body: None,
         }
     }
 
@@ -84,7 +96,7 @@ mod tests {
             "containers:start",
         )]);
         let r = m
-            .match_request("POST", "/v4.0.0/libpod/containers/mycontainer/start")
+            .match_request("POST", "/v4.0.0/libpod/containers/mycontainer/start", &QueryParams::default())
             .unwrap();
         assert_eq!(r.action, "containers:start");
         assert_eq!(r.params["id"], "mycontainer");
@@ -98,14 +110,14 @@ mod tests {
             "containers:start",
         )]);
         assert!(m
-            .match_request("GET", "/v4.0.0/libpod/containers/mycontainer/start")
+            .match_request("GET", "/v4.0.0/libpod/containers/mycontainer/start", &QueryParams::default())
             .is_none());
     }
 
     #[test]
     fn test_version_formats() {
         let m = RouteMatcher::new(vec![route("GET", "/v{version}/test", "test")]);
-        assert!(m.match_request("GET", "/v1/test").is_some());
-        assert!(m.match_request("GET", "/v4.0.0/test").is_some());
+        assert!(m.match_request("GET", "/v1/test", &QueryParams::default()).is_some());
+        assert!(m.match_request("GET", "/v4.0.0/test", &QueryParams::default()).is_some());
     }
 }

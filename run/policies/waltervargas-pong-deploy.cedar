@@ -81,3 +81,26 @@ when {
     (principal.actor == "waltervargas" || principal.actor == "kellenr") &&
     resource.name like "waltervargas-pong-*"
 };
+
+// Attach own pods/volumes and the shared Traefik network to what it creates.
+permit (
+    principal is Permitd::Workflow,
+    action in [Permitd::Action::"pods:use", Permitd::Action::"volumes:use"],
+    resource
+)
+when {
+    principal.repository == "waltervargas/pong" &&
+    (principal.actor == "waltervargas" || principal.actor == "kellenr") &&
+    resource.name like "waltervargas-pong-*"
+};
+
+permit (
+    principal is Permitd::Workflow,
+    action == Permitd::Action::"networks:use",
+    resource
+)
+when {
+    principal.repository == "waltervargas/pong" &&
+    (principal.actor == "waltervargas" || principal.actor == "kellenr") &&
+    resource.name == "apps"
+};

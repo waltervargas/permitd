@@ -52,6 +52,12 @@ pub enum Commands {
         /// Repository owner (extracted from principal if not provided)
         #[arg(long)]
         owner: Option<String>,
+        /// Principal type: Workflow (principal = repository) or Service (principal = sub)
+        #[arg(long, default_value = "Workflow")]
+        principal_type: String,
+        /// Extra or overriding principal attribute, key=value (repeatable)
+        #[arg(long)]
+        attr: Vec<String>,
     },
     /// List all configured route mappings
     Routes {

@@ -7,7 +7,9 @@ method = "POST"
 path_pattern = "/v{version}/libpod/containers/create"
 action = "containers:create"
 resource_type = "Container"
-resource_from = "wildcard"
+resource_from = "body:name"
+# also authorizes secrets:use on every secret the container mounts
+body = "container_create"
 
 [[routes]]
 method = "GET"
@@ -22,6 +24,7 @@ path_pattern = "/v{version}/libpod/containers/{id}/json"
 action = "containers:inspect"
 resource_type = "Container"
 resource_from = "path:id"
+enrich = "container"
 
 [[routes]]
 method = "POST"
@@ -29,6 +32,7 @@ path_pattern = "/v{version}/libpod/containers/{id}/start"
 action = "containers:start"
 resource_type = "Container"
 resource_from = "path:id"
+enrich = "container"
 
 [[routes]]
 method = "POST"
@@ -36,6 +40,7 @@ path_pattern = "/v{version}/libpod/containers/{id}/stop"
 action = "containers:stop"
 resource_type = "Container"
 resource_from = "path:id"
+enrich = "container"
 
 [[routes]]
 method = "DELETE"
@@ -43,6 +48,7 @@ path_pattern = "/v{version}/libpod/containers/{id}"
 action = "containers:remove"
 resource_type = "Container"
 resource_from = "path:id"
+enrich = "container"
 
 [[routes]]
 method = "GET"
@@ -58,7 +64,22 @@ action = "containers:exec"
 resource_type = "Container"
 resource_from = "path:id"
 
+[[routes]]
+method = "POST"
+path_pattern = "/v{version}/libpod/containers/{id}/restart"
+action = "containers:restart"
+resource_type = "Container"
+resource_from = "path:id"
+enrich = "container"
+
 # Image operations
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/images/{id}/exists"
+action = "images:inspect"
+resource_type = "Image"
+resource_from = "path:id"
+
 [[routes]]
 method = "POST"
 path_pattern = "/v{version}/libpod/images/pull"
@@ -93,7 +114,7 @@ method = "POST"
 path_pattern = "/v{version}/libpod/volumes/create"
 action = "volumes:create"
 resource_type = "Volume"
-resource_from = "wildcard"
+resource_from = "body:name"
 
 [[routes]]
 method = "DELETE"
@@ -109,13 +130,20 @@ action = "volumes:list"
 resource_type = "Volume"
 resource_from = "wildcard"
 
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/volumes/{id}/exists"
+action = "volumes:inspect"
+resource_type = "Volume"
+resource_from = "path:id"
+
 # Network operations
 [[routes]]
 method = "POST"
 path_pattern = "/v{version}/libpod/networks/create"
 action = "networks:create"
 resource_type = "Network"
-resource_from = "wildcard"
+resource_from = "body:name"
 
 [[routes]]
 method = "DELETE"
@@ -137,7 +165,7 @@ method = "POST"
 path_pattern = "/v{version}/libpod/pods/create"
 action = "pods:create"
 resource_type = "Pod"
-resource_from = "wildcard"
+resource_from = "body:name"
 
 [[routes]]
 method = "POST"
@@ -158,4 +186,43 @@ method = "DELETE"
 path_pattern = "/v{version}/libpod/pods/{id}"
 action = "pods:remove"
 resource_type = "Pod"
+resource_from = "path:id"
+
+# Secret operations
+[[routes]]
+method = "POST"
+path_pattern = "/v{version}/libpod/secrets/create"
+action = "secrets:create"
+resource_type = "Secret"
+resource_from = "query:name"
+
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/secrets/json"
+action = "secrets:list"
+resource_type = "Secret"
+resource_from = "wildcard"
+
+# showsecret present (any value, any case) returns the secret value
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/secrets/{id}/json"
+action = "secrets:reveal"
+resource_type = "Secret"
+resource_from = "path:id"
+query_present = "showsecret"
+
+[[routes]]
+method = "GET"
+path_pattern = "/v{version}/libpod/secrets/{id}/json"
+action = "secrets:inspect"
+resource_type = "Secret"
+resource_from = "path:id"
+query_absent = "showsecret"
+
+[[routes]]
+method = "DELETE"
+path_pattern = "/v{version}/libpod/secrets/{id}"
+action = "secrets:remove"
+resource_type = "Secret"
 resource_from = "path:id"

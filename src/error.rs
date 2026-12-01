@@ -24,6 +24,12 @@ pub enum AppError {
     #[error("Missing or invalid Authorization header")]
     Unauthorized,
 
+    #[error("Bad request: {0}")]
+    BadRequest(String),
+
+    #[error("Request body too large")]
+    PayloadTooLarge,
+
     #[error("No matching route for request")]
     NoRouteMatch,
 
@@ -43,6 +49,8 @@ impl IntoResponse for AppError {
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::Forbidden | AppError::NoRouteMatch => StatusCode::FORBIDDEN,
             AppError::Proxy(_) => StatusCode::BAD_GATEWAY,
+            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
 

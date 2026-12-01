@@ -1,4 +1,4 @@
-use cedar_policy::{Authorizer, PolicySet, Schema};
+use cedar_policy::{Authorizer, PolicySet, Schema, ValidationMode, Validator};
 
 use crate::error::AppError;
 
@@ -15,6 +15,19 @@ impl CedarEngine {
         let policy_set: PolicySet = policies_str
             .parse()
             .map_err(|e: cedar_policy::ParseErrors| AppError::CedarPolicy(format!("{}", e)))?;
+        // Strict validation: a policy that would error at evaluation time is skipped by
+        // Cedar, which silently disables forbid guardrails. Refuse to load such policies.
+        let result = Validator::new(schema.clone()).validate(&policy_set, ValidationMode::Strict);
+        for w in result.validation_warnings() {
+            tracing::warn!(warning = %w, "Cedar validation warning");
+        }
+        if !result.validation_passed() {
+            let errors: Vec<String> = result.validation_errors().map(|e| e.to_string()).collect();
+            return Err(AppError::CedarPolicy(format!(
+                "policy validation failed: {}",
+                errors.join("; ")
+            )));
+        }
         Ok(Self {
             authorizer: Authorizer::new(),
             policy_set,
@@ -52,6 +65,26 @@ mod tests {
         let schema_str = include_str!("../../schema.cedarschema");
         let engine = CedarEngine::from_str(schema_str, "").unwrap();
         assert!(engine.schema.is_some());
+    }
+
+    #[test]
+    fn strict_validation_rejects_untyped_attribute_access() {
+        let schema = include_str!("../../schema.cedarschema");
+        // `actor` does not exist on Permitd::Service, so strict validation must refuse it.
+        let p = r#"forbid(principal, action, resource) unless { principal.actor == "x" };"#;
+        let err = CedarEngine::from_str(schema, p).err().expect("must reject");
+        assert!(err.to_string().contains("actor"), "{err}");
+    }
+
+    #[test]
+    fn schema_has_service_secret_and_container_tags() {
+        let schema = include_str!("../../schema.cedarschema");
+        let p = r#"
+permit(principal is Permitd::Service, action == Permitd::Action::"secrets:reveal", resource is Permitd::Secret)
+  when { principal.sub == "finxul-ai-backend" && resource.name like "finxul-*" };
+permit(principal is Permitd::Service, action == Permitd::Action::"containers:restart", resource is Permitd::Container)
+  when { resource.hasTag("finxul.ai/project") };"#;
+        CedarEngine::from_str(schema, p).unwrap();
     }
 
     #[test]

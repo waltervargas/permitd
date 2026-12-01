@@ -1,77 +1,153 @@
 use jsonwebtoken::jwk::JwkSet;
 use reqwest::Client;
-use std::sync::Arc;
+use serde::Deserialize;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::error::AppError;
 
+/// Minimum interval between refetches triggered by an unknown `kid`.
+const UNKNOWN_KID_REFETCH: Duration = Duration::from_secs(60);
+/// After any refresh attempt (failed or not), wait this long before retrying a stale cache.
+const REFRESH_BACKOFF: Duration = Duration::from_secs(30);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// JWKS for one issuer, located through OIDC discovery and cached.
+///
+/// Keys sit behind an `RwLock` that is never held across network I/O. At most one
+/// refresh runs at a time (`refresh` mutex); while it runs, other requests verify
+/// against the cached keys instead of queueing behind the fetch. Only the very
+/// first lookup, with nothing cached yet, waits for it.
 pub struct JwksCache {
-    jwks: Arc<RwLock<CachedJwks>>,
+    issuer: String,
     client: Client,
-    jwks_url: String,
     ttl: Duration,
+    keys: RwLock<Cached>,
+    refresh: Mutex<RefreshState>,
 }
 
-struct CachedJwks {
+struct Cached {
     keys: JwkSet,
-    fetched_at: Instant,
+    fetched_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct RefreshState {
+    last_attempt: Option<Instant>,
+    last_unknown_kid_fetch: Option<Instant>,
+}
+
+#[derive(Deserialize)]
+struct Discovery {
+    issuer: String,
+    jwks_uri: String,
 }
 
 impl JwksCache {
-    pub fn new(issuer: &str, ttl_secs: u64) -> Self {
-        let jwks_url = format!("{}/.well-known/jwks", issuer.trim_end_matches('/'));
+    /// Discovery happens lazily, on the first key lookup.
+    pub fn discover(issuer: &str, ttl_secs: u64) -> Self {
         Self {
-            jwks: Arc::new(RwLock::new(CachedJwks {
-                keys: JwkSet { keys: vec![] },
-                fetched_at: Instant::now() - Duration::from_secs(ttl_secs + 1),
-            })),
-            client: Client::new(),
-            jwks_url,
+            issuer: issuer.to_string(),
+            client: Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("reqwest client"),
             ttl: Duration::from_secs(ttl_secs),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn new_with_keys(keys: JwkSet) -> Self {
-        Self {
-            jwks: Arc::new(RwLock::new(CachedJwks {
-                keys,
-                fetched_at: Instant::now(),
-            })),
-            client: Client::new(),
-            jwks_url: String::new(),
-            ttl: Duration::from_secs(3600),
+            keys: RwLock::new(Cached {
+                keys: JwkSet { keys: vec![] },
+                fetched_at: None,
+            }),
+            refresh: Mutex::new(RefreshState::default()),
         }
     }
 
     pub async fn get_key(&self, kid: &str) -> Option<jsonwebtoken::DecodingKey> {
+        let (found, stale, never) = {
+            let c = self.keys.read().await;
+            (
+                Self::find_key(&c.keys, kid),
+                c.fetched_at.is_none_or(|t| t.elapsed() >= self.ttl),
+                c.fetched_at.is_none(),
+            )
+        };
+        if found.is_some() && !stale {
+            return found;
+        }
+        // A refresh may help. Never queue behind one in progress unless nothing is cached.
+        let mut rs = if never {
+            self.refresh.lock().await
+        } else {
+            match self.refresh.try_lock() {
+                Ok(rs) => rs,
+                Err(_) => return found,
+            }
+        };
+        // Re-check: a refresh may have finished while we waited.
         {
-            let cached = self.jwks.read().await;
-            if cached.fetched_at.elapsed() < self.ttl {
-                return Self::find_key(&cached.keys, kid);
+            let c = self.keys.read().await;
+            let fresh = c.fetched_at.is_some_and(|t| t.elapsed() < self.ttl);
+            if fresh && let Some(k) = Self::find_key(&c.keys, kid) {
+                return Some(k);
             }
         }
-        if let Ok(new_keys) = self.fetch_jwks().await {
-            let mut cached = self.jwks.write().await;
-            cached.keys = new_keys;
-            cached.fetched_at = Instant::now();
-            return Self::find_key(&cached.keys, kid);
+        let backing_off = rs.last_attempt.is_some_and(|t| t.elapsed() < REFRESH_BACKOFF);
+        let should_fetch = if stale {
+            !backing_off
+        } else {
+            // Fresh cache, unknown kid: maybe a key rollover. At most once a minute.
+            rs.last_unknown_kid_fetch
+                .is_none_or(|t| t.elapsed() >= UNKNOWN_KID_REFETCH)
+        };
+        if !should_fetch {
+            return found;
         }
-        let cached = self.jwks.read().await;
-        Self::find_key(&cached.keys, kid)
+        if !stale {
+            rs.last_unknown_kid_fetch = Some(Instant::now());
+        }
+        rs.last_attempt = Some(Instant::now());
+        match self.fetch().await {
+            Ok(keys) => {
+                let mut c = self.keys.write().await;
+                c.keys = keys;
+                c.fetched_at = Some(Instant::now());
+                Self::find_key(&c.keys, kid)
+            }
+            Err(e) => {
+                // Keep serving the previous keys.
+                tracing::warn!(issuer = %self.issuer, error = %e, "JWKS refresh failed");
+                found
+            }
+        }
     }
 
-    async fn fetch_jwks(&self) -> Result<JwkSet, AppError> {
+    async fn fetch(&self) -> Result<JwkSet, AppError> {
+        let base = self.issuer.trim_end_matches('/');
+        let url = format!("{base}/.well-known/openid-configuration");
+        let disc: Discovery = self.get_json(&url).await?;
+        if disc.issuer != self.issuer {
+            return Err(AppError::JwksFetch(format!(
+                "discovery issuer {:?} does not match configured issuer",
+                disc.issuer
+            )));
+        }
+        check_jwks_uri(&disc.jwks_uri)?;
+        self.get_json(&disc.jwks_uri).await
+    }
+
+    async fn get_json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T, AppError> {
         let resp = self
             .client
-            .get(&self.jwks_url)
+            .get(url)
             .send()
             .await
-            .map_err(|e| AppError::JwksFetch(e.to_string()))?;
-        resp.json::<JwkSet>()
+            .map_err(|e| AppError::JwksFetch(e.without_url().to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AppError::JwksFetch(format!("HTTP {}", resp.status())));
+        }
+        resp.json::<T>()
             .await
-            .map_err(|e| AppError::JwksFetch(e.to_string()))
+            .map_err(|e| AppError::JwksFetch(e.without_url().to_string()))
     }
 
     fn find_key(jwks: &JwkSet, kid: &str) -> Option<jsonwebtoken::DecodingKey> {
@@ -82,15 +158,27 @@ impl JwksCache {
     }
 }
 
+/// `jwks_uri` must be https, except on loopback (tests).
+fn check_jwks_uri(uri: &str) -> Result<(), AppError> {
+    let url = reqwest::Url::parse(uri).map_err(|e| AppError::JwksFetch(e.to_string()))?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"));
+    if url.scheme() == "https" || (url.scheme() == "http" && loopback) {
+        Ok(())
+    } else {
+        Err(AppError::JwksFetch(format!("jwks_uri must be https: {uri}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_jwks_cache_returns_cached_keys() {
-        let test_jwks = r#"{"keys":[{"kty":"RSA","kid":"test-key-1","use":"sig","alg":"RS256","n":"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw","e":"AQAB"}]}"#;
-        let cache = JwksCache::new_with_keys(serde_json::from_str(test_jwks).unwrap());
-        assert!(cache.get_key("test-key-1").await.is_some());
-        assert!(cache.get_key("nonexistent").await.is_none());
+    #[test]
+    fn jwks_uri_scheme_rules() {
+        assert!(check_jwks_uri("https://example.com/keys").is_ok());
+        assert!(check_jwks_uri("http://127.0.0.1:9/keys").is_ok());
+        assert!(check_jwks_uri("http://localhost/keys").is_ok());
+        assert!(check_jwks_uri("http://example.com/keys").is_err());
+        assert!(check_jwks_uri("file:///etc/passwd").is_err());
     }
 }
